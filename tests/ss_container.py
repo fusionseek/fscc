@@ -94,6 +94,39 @@ def start(binary, config, port, service=False):
         raise
 
 
+def datagram_test(socks, blocked):
+    with contextlib.ExitStack() as stack:
+        control = stack.enter_context(socket.create_connection((LO, socks), timeout=5))
+        reader = stack.enter_context(control.makefile("rb"))
+        target, client = (stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                          for _ in range(2))
+        for sock in (target, client):
+            sock.bind((LO, 0))
+            sock.settimeout(2 if blocked else 5)
+
+        def addr(sock):
+            return b"\x01" + socket.inet_aton(LO) + sock.getsockname()[1].to_bytes(2, "big")
+
+        control.sendall(b"\x05\x01\x00")
+        check(reader.read(2) == b"\x05\x00", "UDP control negotiation failed")
+        control.sendall(b"\x05\x03\x00" + addr(client))
+        reply = reader.read(10)
+        check(len(reply) == 10 and reply[:4] == b"\x05\x00\x00\x01", "UDP associate failed")
+        port = int.from_bytes(reply[-2:], "big")
+        header = b"\x00\x00\x00" + addr(target)
+        client.sendto(header + b"udp-ping", (LO, port))
+        try:
+            request, peer = target.recvfrom(256)
+        except socket.timeout:
+            if blocked:
+                return
+            raise
+        check(not blocked, "deployed ACL allowed a UDP loopback target")
+        check(request == b"udp-ping", "unexpected UDP payload")
+        target.sendto(b"udp-pong", peer)
+        check(client.recv(256) == header + b"udp-pong", "missing UDP reply")
+
+
 def roundtrip(tmp, config, local, blocked):
     # Check the installed ACL first. The positive case uses a private replica
     # without the loopback restriction, leaving the deployed files untouched.
@@ -108,8 +141,9 @@ def roundtrip(tmp, config, local, blocked):
         path = tmp / "client.json"
         path.write_text(json.dumps(dict(server=LO, server_port=port, local_address=LO,
                                         local_port=socks, method=config["method"],
-                                        password=config["password"], mode="tcp_only")))
+                                        password=config["password"], mode="tcp_and_udp")))
         stack.callback(stop, start(local, path, socks))
+        datagram_test(socks, blocked)
         listener = stack.enter_context(socket.socket())
         listener.bind((LO, 0))
         listener.listen(1)
@@ -237,4 +271,4 @@ if __name__ == "__main__":
         frames = traceback.extract_tb(error.__traceback__)
         lines = " -> ".join("{}:{}".format(f.name, f.lineno) for f in frames)
         sys.exit("SS container test failed: {} at {}".format(type(error).__name__, lines))
-    print("AlmaLinux {}: SS lifecycle, ACL and TCP forwarding passed".format(version))
+    print("AlmaLinux {}: SS lifecycle, ACL and TCP/UDP forwarding passed".format(version))

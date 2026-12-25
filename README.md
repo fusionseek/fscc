@@ -1,8 +1,25 @@
 # fscc
 
-`fscc` 在 macOS 上通过指定的 SSH 或 SOCKS5 节点运行 Claude Code。节点不可用时会拒绝直连。它只为本次前台会话和子进程设置限制，保留原有的 Claude 登录信息、系统代理和 Surge 配置。
+`fscc` 在 macOS 上让 Claude Code 通过指定的 SSH 或 SOCKS5 节点联网。代理失效时拒绝直连。每次启动只限制本次前台会话及子进程，保留原有 Claude 登录信息和系统代理设置。
 
-[下载 Linux 服务端单文件](https://github.com/fusionseek/fscc/releases/download/v0.3.2/fscc) · [核对 SHA-256](https://github.com/fusionseek/fscc/releases/download/v0.3.2/SHA256SUMS) · [查看服务端源码](deploy-server.py)
+**从 0.4.0 起，`fscc server deploy` 默认在 VPS 部署两项独立服务。** SSH 节点供 Claude Code 使用。Shadowsocks（SS）供 Surge 使用，首次默认监听 **TCP 和 UDP 8388**。只需要 SSH 时请加 `--ssh-only`。程序不会自动修改 Surge 配置。
+
+[下载 Linux 单文件](https://github.com/fusionseek/fscc/releases/download/v0.4.0/fscc) · [核对 SHA-256](https://github.com/fusionseek/fscc/releases/download/v0.4.0/SHA256SUMS) · [查看服务端源码](deploy-server.py)
+
+| 目标 | 从这里开始 |
+| --- | --- |
+| 在 Mac 上管理自己的 VPS | [安装 Mac 客户端](#在-mac-上安装)，然后[远程部署](#从-mac-远程部署) |
+| 在 VPS 控制台部署 | [下载 Linux 单文件](#在-linux-vps-上直接部署) |
+| 已有 SSH 节点，只给 Surge 补装 SS | [单独部署和管理 Shadowsocks](#单独部署和管理-shadowsocks) |
+| 已有 SOCKS5 代理 | [直接添加节点](#使用普通-socks5-节点) |
+
+已有 SSH 节点、VPS 控制台无法复制时，先[升级 Linux 版](#在-linux-vps-上直接部署)，然后在 VPS 运行下面的命令。根据提示输入公网 IP 和企业微信机器人 Webhook。**群里会收到可直接使用的代理密码，请只发到可信私密群。**
+
+```bash
+fscc server ss deploy --wecom-surge
+```
+
+如果已经部署了 SS，只需运行 `fscc server ss show --wecom-surge` 重发配置。把消息中的整行粘贴到 Surge 的 `[Proxy]` 段。
 
 ## 在 Mac 上安装
 
@@ -14,7 +31,7 @@ cd fscc
 ./install.sh
 ```
 
-新开一个 zsh 终端，输入 `fscc --version` 应看到 `fscc 0.3.2`。使用 Claude 前请安装 Claude Code，确保 `claude` 在 PATH 中并完成登录。
+新开一个 zsh 终端，输入 `fscc --version` 应看到 `fscc 0.4.0`。使用 Claude 前请安装 Claude Code，确保 `claude` 在 PATH 中并完成登录。
 
 安装器按 Cargo.lock 编译，将可执行文件复制到 `~/.local/bin/fscc`，再更新 `~/.zshrc` 中的 fscc 入口。设置了 `ZDOTDIR` 时使用该目录的 `.zshrc`。重复安装不会新增重复入口。安装完成后可移动源码目录。
 
@@ -22,16 +39,21 @@ cd fscc
 - `./install.sh --no-shell` 保持 shell 配置不变。可直接运行 `~/.local/bin/fscc`。
 - 如果只需要普通代理，请跳至 [使用普通 SOCKS5 节点](#使用普通-socks5-节点)。
 
-## 在自己的 VPS 上部署 SSH 节点
+## 部署前先确认
 
-有两种部署方式，任选一种。VPS 需要运行 systemd、OpenSSH 和 Python 3.6 或更高版本，支持 AlmaLinux、Ubuntu 和 Debian。请保留当前 SSH 管理连接，直到新节点验证通过。在 AlmaLinux 上缺少依赖时，可在 VPS 以 root 身份安装。
+- VPS 需要 AlmaLinux、Debian 或 Ubuntu，使用 systemd 和 Python 3.6 或更高版本。部署 SSH 需要运行中的 OpenSSH Server、`ssh-keygen` 和 Ed25519 支持。请保留管理连接，直到新节点验证通过。
+- SS 支持 x86_64 和 aarch64，Python 需支持 lzma。首次安装默认通过 HTTPS 从 GitHub 下载并校验 [shadowsocks-rust v1.25.0](https://github.com/shadowsocks/shadowsocks-rust/releases/tag/v1.25.0)。[离线安装](#离线安装-shadowsocks)可以使用本地归档。
+- 示例中的 `203.0.113.10` 是文档地址，请换成客户端能访问的 VPS 数字 IP。`--port` 是 SSH 外部端口，`--ss-port` 是 SS 的 TCP 和 UDP 端口，范围为 1024 到 65535。两者须不同。有 NAT 时请为 SS 配置同端口映射。
+- 如果 firewalld 正在运行，脚本默认在其默认区域放行 SS 端口的 TCP 和 UDP 入站，补齐运行时规则和永久规则。使用 `--no-firewall` 可跳过添加，不会撤销已有规则。其他主机防火墙、非默认区域和云安全组需要自行配置，建议仅向可信来源放行。SSH 保留原有端口和防火墙设置。
+
+AlmaLinux 缺少工具时可在 VPS 以 root 身份安装。
 
 ```bash
-dnf install -y python3 openssh-clients policycoreutils curl
+dnf install -y python3 openssh-clients shadow-utils policycoreutils curl
 systemctl is-active sshd.service
 ```
 
-### 方式一 · 在 Mac 上直接部署
+## 从 Mac 远程部署
 
 ```zsh
 fscc server deploy
@@ -39,38 +61,40 @@ fscc doctor vps
 fscc run vps
 ```
 
-按提示输入 VPS 的数字 IP、SSH 管理账号和外部端口。首次使用时，程序会调用 ssh-keygen 生成专用密钥，请设置私钥口令。首次 SSH 连接时请通过 VPS 控制台核对主机指纹。
+按提示输入 VPS 的 IP、管理账号和 SSH 端口。第一次使用会调用 `ssh-keygen` 生成专用密钥，建议设置私钥口令。首次连接请通过 VPS 控制台核对主机指纹。
 
-Mac 使用系统 OpenSSH 和现有管理账号，将内置的 [部署脚本](deploy-server.py) 与专用公钥通过 SSH 标准输入发送给 VPS。无需在 VPS 上另行下载工具。部署成功会输出一行 `fscc+ssh://` 地址并保存为 `vps`。如果同名节点的地址或主机公钥不同，程序会保留旧节点。
+Mac 通过系统 OpenSSH 发送内置部署脚本和专用公钥，VPS 无需预装 `fscc`。成功后标准输出只有一行 `fscc+ssh://` 地址，Mac 自动将它保存为 `vps`。同名节点的地址或主机公钥不同时保留旧节点。要导出 SS 密码，另行运行 `fscc server ss show`。
 
-也可以显式指定参数。请将示例 IP、端口、管理账号和管理密钥路径换成实际值。
+也可以使用指定管理密钥和非默认端口。下面先预检，再部署为 `work`。
 
 ```zsh
-fscc server deploy --host 203.0.113.10 --port 2222 --user admin -i ~/.ssh/id_ed25519 --check
-fscc server deploy --host 203.0.113.10 --port 2222 --user admin -i ~/.ssh/id_ed25519 --name work
+fscc server deploy --host 203.0.113.10 --port 2222 --user admin -i ~/.ssh/id_ed25519 --ss-port 8388 --check
+fscc server deploy --host 203.0.113.10 --port 2222 --user admin -i ~/.ssh/id_ed25519 --ss-port 8388 --name work
 fscc doctor work
+fscc server ss show --host 203.0.113.10 --port 2222 --user admin -i ~/.ssh/id_ed25519
 ```
 
-- 提供 `--host` 时默认使用 root 和端口 22。非 root 账号需要已具备非交互 sudo 权限。如果 sudo 需要密码，直接使用方式二即可。
-- 管理连接不加载 SSH 配置文件。可使用 `-i` 指定管理私钥，或使用本机 OpenSSH 默认密钥、agent。程序不会转发 agent，管理私钥与 `~/.ssh/fscc_vps` 均保留在 Mac。
-- `--check` 只预检服务端配置和公钥，不创建远端账号、不替换 SSH 配置、不重载服务、不保存节点。Mac 若缺少专用密钥，首次预检也会提示生成。
+Mac 上 `server deploy` 和所有 `server ss` 命令共用以下 SSH 管理参数。
 
-### 方式二 · 在 VPS 上下载单文件部署
+| 选项 | 用途 |
+| --- | --- |
+| `--host` | VPS 数字 IP，省略时交互输入。脚本调用时必须提供 |
+| `--port`、`-p` | 管理 SSH 端口，默认 22 |
+| `--user` | 默认 root。其他管理员需要免交互 `sudo -n` |
+| `--identity`、`-i` | 管理私钥路径。也可使用 OpenSSH 默认密钥或本机 agent |
 
-**先在 Mac 上**运行以下命令，复制输出的整行 `ssh-ed25519` 公钥。请勿上传私钥。再次运行只会显示已有公钥。
+管理连接不加载 SSH 配置文件，不转发 agent。管理私钥和转发专用私钥 `~/.ssh/fscc_vps` 均保留在 Mac。若 sudo 需要密码，可在 VPS 上使用下面的部署方式。
 
-```zsh
-fscc keygen
-```
+## 在 Linux VPS 上直接部署
 
-**在 VPS 上**以 root 身份下载并校验版本固定的服务端文件。它使用系统 Python 3 标准库，x86_64 和 ARM64 共用同一个脚本，无需在服务器上编译 Rust。安装目标为 `/usr/local/bin/fscc`，请确认此处没有其他同名工具。
+在 VPS 上以 root 身份执行。普通用户可使用 `sudo`。确认 `/usr/local/bin/fscc` 没有同名的其他工具，安装或升级都可用这段命令。
 
 ```bash
 (
   set -eu
   tmp=$(mktemp -d)
   cd "$tmp"
-  base=https://github.com/fusionseek/fscc/releases/download/v0.3.2
+  base=https://github.com/fusionseek/fscc/releases/download/v0.4.0
   curl -fsSL --proto '=https' --proto-redir '=https' "$base/fscc" -o fscc
   curl -fsSL --proto '=https' --proto-redir '=https' "$base/SHA256SUMS" -o SHA256SUMS
   sha256sum -c SHA256SUMS
@@ -82,70 +106,107 @@ fscc keygen
 )
 ```
 
-```bash
-fscc server deploy
-```
+Linux 版用 Python 标准库运行，默认显示英文提示。支持中文的终端可在操作后加 `--lang zh`。如果只部署 SS，直接跳到[单独部署和管理 Shadowsocks](#单独部署和管理-shadowsocks)。
 
-Linux 版默认显示纯英文提示，适合无法显示汉字的 VPS 网页控制台。支持中文的终端可用 `fscc server deploy --lang zh`。语言只影响提示和帮助，地址始终是同一行 ASCII 文本。
+**第一步，在 Mac 上运行 `fscc keygen`。** 复制它输出的整行 `ssh-ed25519` 公钥，私钥留在 Mac。已有密钥时该命令只显示公钥。
 
-| 屏幕提示 | 输入内容 |
-| --- | --- |
-| `VPS public IP address` | Mac 连接 VPS 时使用的数字 IP |
-| `External SSH port` | SSH 对外端口，通常为 22 |
-| `Paste the full ssh-ed25519 public key` | Mac 上 `fscc keygen` 输出的整行公钥 |
-
-方括号中有默认值时，可按回车接受。服务器有 NAT 映射时需要填写外部 IP 和端口。若 root 的 PATH 不包含 `/usr/local/bin`，可使用 `/usr/local/bin/fscc server deploy`。以普通账号登录时可使用 `sudo /usr/local/bin/fscc server deploy`。
-
-也可以在 VPS 用已经上传的公钥预检，确认无误后部署。
+**第二步，在 VPS 上运行 `fscc server deploy`。** 按提示确认外部 IP 和 SSH 端口，粘贴公钥。也可以使用已上传的公钥文件，`--key-file -` 支持从标准输入读取。
 
 ```bash
 fscc server deploy --host 203.0.113.10 --port 22 --key-file ./fscc_vps.pub --check
 fscc server deploy --host 203.0.113.10 --port 22 --key-file ./fscc_vps.pub
 ```
 
-将部署成功后输出的整行 `fscc+ssh://fsccproxy@…?hostkey=…` 地址复制回 Mac。地址中包含服务器公钥，请通过可信管理连接获取。旧用法 `python3 -I deploy-server.py --host … --key-file …` 仍可用。
+**第三步，在 Mac 导入。** 通过可信管理连接复制 VPS 输出的整行 `fscc+ssh://fsccproxy@…?hostkey=…`，运行以下命令。
 
 ```zsh
-fscc add vps     # 提示时粘贴地址，输入不会回显
+fscc add vps     # 在隐藏提示下粘贴地址
 fscc doctor vps
 fscc run vps
 ```
 
-### 重新显示节点地址
+忘记复制地址时，在 VPS 上运行 `fscc server show`，必要时加 `--host 203.0.113.10 --port 22`。它读取现有授权和主机公钥，不重新部署、不重载服务。旧版直接运行 `python3 -I deploy-server.py --host … --key-file …` 仍只部署 SSH。使用新命令 `python3 -I deploy-server.py server deploy` 才默认部署两项服务。
 
-已在 VPS 上完成部署但没有复制地址时，在 VPS 上以 root 身份运行以下命令。当前版本也能读取 0.3.0 和 0.3.1 部署的节点。
+### 预检与部分成功
 
-```bash
-fscc server show
-```
+- `--check` 预检所选服务，不创建远程账号、不修改正式服务配置或防火墙、不保存节点、不输出节点 URI 和密码。Mac 首次预检 SSH 时可能提示生成专用密钥。SS 会检查架构、已有安装和端口，默认不下载二进制。预检不验证云安全组和外部可达性。
+- `--ssh-only` 只部署或预检 SSH，不能与 `--ss-port`、`--ss-archive`、`--no-firewall` 或 `--wecom-surge` 一起使用。它不会卸载已部署的 SS。
+- 联合部署先处理 SSH，再处理 SS。**退出码 4** 表示 SSH 已就绪但 SS 失败。SSH 地址仍会输出，Mac 会校验并保存有效节点。检查错误后用 `fscc server ss deploy` 单独重试，无需重新授权 SSH。
 
-它读取现有授权、SSH 配置和当前主机公钥，请确认 Mac 实际访问的公网 IP 和端口。也可以指定 `fscc server show --host 203.0.113.10 --port 22`。该命令无需再次粘贴 Mac 公钥，不写入配置或重载服务。若尚未部署，请先执行 `fscc server deploy`。`--check` 只做预检，不会输出节点地址。
+## 单独部署和管理 Shadowsocks
 
-### 从 VPS 发到企业微信
-
-如果网页控制台无法复制输出，可在 Linux VPS 上运行以下命令。已部署的节点无需重新部署。默认不发送消息。
+已有 SSH 节点时，升级到 0.4.0 后直接补装 SS。此操作不需要 `fscc keygen`，不会读写 Mac 节点配置或改动 SSH 授权。下面的命令在 Mac 和 VPS 上任选一处执行。Mac 上可追加 SSH 管理参数，Linux 本机请使用 root 身份。
 
 ```bash
-fscc server show --wecom       # 只发 hostkey 值
-fscc server show --wecom-uri   # 发整行地址，可直接复制到 Mac 的 fscc add vps
+fscc server ss deploy --host 203.0.113.10 --check
+fscc server ss deploy --host 203.0.113.10
 ```
 
-如果是首次部署，使用 `fscc server deploy --wecom` 或 `fscc server deploy --wecom-uri`。先完成节点配置，看到 `WeCom robot URL or key (hidden) >` 再输入指定群机器人的 Webhook 地址或 `key=` 后的值，按回车。请在可信的交互终端操作，输入不会回显。fscc 不保存机器人密钥。不要将其写进命令行或聊天记录。
+**`server ss deploy` 和 `server ss show` 默认输出包含密码的一行 Surge 配置。** 请在私密终端中操作，避免将输出写进共享日志。把完整一行放进 Surge 配置已有的 `[Proxy]` 段，按需要在策略组或规则中引用 `FSCC-SS`。以下仅展示格式，请粘贴命令输出的真实配置。
 
-- `--wecom` 只发送 `?hostkey=` 后的服务器公钥编码。它能识别主机，不能单独作为节点地址导入。
-- `--wecom-uri` 发送一整行 `fscc+ssh://` 地址，群内所有成员都能看到 VPS 的 IP、端口、转发账号及主机公钥。仅在可信群使用，导入前确认消息来源。两种方式都不发送私钥、口令或 Mac 的授权公钥。
-- 服务端按[企业微信群机器人文本消息格式](https://developer.cloud.tencent.com/article/1452633)通过 HTTPS 直接访问 `qyapi.weixin.qq.com`，不使用代理环境变量或跟随重定向。VPS 需要可访问该域名的 443 端口。此通知不改变受限 SSH 账号的转发规则。
-- 只在 Linux 上明确指定一个发送选项时推送一次。`--check` 不能和通知选项组合。退出码 3 表示节点已就绪，但消息未确认送达。先检查群聊，需要时用 `fscc server show` 加原发送选项重试。脚本不会自动重发或回滚部署。
+```ini
+[Proxy]
+FSCC-SS = ss, 203.0.113.10, 8388, encrypt-method=2022-blake3-aes-256-gcm, password=<服务端生成的完整密码>, udp-relay=true
+```
 
-### 验证与安全限制
+[Surge 手册](https://manual.nssurge.com/policies/shadowsocks.html)说明此方法使用 32 字节密钥的 Base64 编码。保留结尾的 `=`。需要其他兼容客户端时，可用 `--uri` 导出 [SIP002](https://shadowsocks.org/doc/sip002.html) 格式的 `ss://` 地址。它也含完整密码。`fscc add` 接受 SSH 和 SOCKS5 节点，SS 配置请交给 Surge 或支持该方法的客户端。
 
-以后可以直接输入 `fscc`，选择已保存的节点。SSH 隧道随本次会话启停，使用专属的本地 Unix 套接字。连接时由本机 OpenSSH 询问私钥口令。服务器主机密钥变更时会拒绝连接，请通过独立可信渠道核实新密钥，再重新部署并用 `fscc add vps --replace` 更新节点。
+下表命令可在两端使用。Mac 上请追加 SSH 管理参数，或根据提示输入。Linux 本机的 `show` 默认读取部署时的 IP，`--host` 仅覆盖本次导出地址。
+
+| 命令 | 结果 |
+| --- | --- |
+| `fscc server ss deploy --ss-port 8388` | 安装或验证服务。重复部署同一地址时沿用端口和密码 |
+| `fscc server ss show --surge` | 查看当前 Surge 配置，不改密码 |
+| `fscc server ss show --uri` | 查看 `ss://` 地址 |
+| `fscc server ss status` | 输出 `active`、`inactive` 或 `not installed`。检查 systemd 与服务账号的 TCP、UDP 监听，不输出密码 |
+| `fscc server ss rotate --yes` | 更换密码并重启服务。成功后输出 `rotated`，重新执行 `show` 更新所有客户端 |
+| `fscc server ss uninstall --yes` | 停止并移除托管的 SS 服务和配置，成功后输出 `uninstalled` |
+
+首次部署未指定 `--ss-port` 时使用 8388。已有安装时省略该参数会沿用当前端口。要更换实际监听端口或部署 IP，先检查安全组，确认可接受服务中断和密钥更换，再卸载并重装。`status` 只检查 VPS 本机状态，部署后还应在 Surge 中测试。检查服务日志可在 VPS 执行 `journalctl -u fscc-ss.service -n 50`。
+
+### 离线安装 Shadowsocks
+
+如果 VPS 无法从 GitHub 下载，在可联网的设备下载与 VPS 架构匹配的 [v1.25.0 原始归档](https://github.com/shadowsocks/shadowsocks-rust/releases/tag/v1.25.0)，将压缩包传到 VPS。Linux 本机的 `server deploy` 或 `server ss deploy` 支持 `--ss-archive FILE`。例如在 x86_64 上运行以下命令。
+
+```bash
+pkg=/root/shadowsocks-v1.25.0.x86_64-unknown-linux-musl.tar.xz
+fscc server ss deploy --host 203.0.113.10 --ss-archive "$pkg" --check
+fscc server ss deploy --host 203.0.113.10 --ss-archive "$pkg"
+```
+
+aarch64 使用 `shadowsocks-v1.25.0.aarch64-unknown-linux-musl.tar.xz`。在线和离线安装都会在解压前检查归档大小及内置的 SHA-256，拒绝超过 16 MiB 或校验不符的文件。指定本地包时 `--check` 也会校验归档。
+
+## 从 VPS 发送到企业微信
+
+只有 Linux 端支持发送。请在可信交互终端运行，等到隐藏提示后再输入机器人 Webhook 地址或 `key=` 后的值。不要把机器人密钥放进命令行。每次只选择一种发送格式，默认不发送。
+
+| VPS 命令 | 发送内容 |
+| --- | --- |
+| `fscc server show --wecom` | 只发送 SSH 服务器公钥的 `hostkey` 值，不能单独导入 |
+| `fscc server show --wecom-uri` | 完整 SSH 地址，包含 VPS IP、端口、转发账号和主机公钥，可导入 Mac |
+| `fscc server ss show --wecom-surge` | **完整 Surge 配置，包含可直接使用的 SS 密码** |
+
+**只向可信私密群发送 SS 配置。** 全体群成员都能使用这条代理。密码外泄时立即执行 `fscc server ss rotate --yes` 并更新客户端。`server ss show` 和 `server ss deploy` 下的 `--wecom` 是 `--wecom-surge` 的别名，也会发送密码，且不在终端打印配置。请留意 SSH 的 `server show --wecom` 只发主机公钥值。
+
+联合部署时可选 `fscc server deploy --wecom`、`--wecom-uri` 或 `--wecom-surge`。标准输出仍只有 SSH 地址。`--check` 不能发送通知。脚本不会保存机器人密钥，通过 HTTPS 直连 `qyapi.weixin.qq.com:443`，不跟随重定向。**退出码 3** 表示节点已就绪，但未确认消息送达。先检查群聊，需要时用对应的 `show` 命令重发。程序不会自动重发或回滚部署。
+
+## VPS 账号、权限和恢复
+
+### Shadowsocks
+
+- 专用系统账号 `fsccss` 使用 nologin，服务为 `fscc-ss.service`，程序位于 `/usr/local/bin/fscc-ssserver`。`/etc/fscc-ss/` 权限 `0750`，`server.json` 与 `outbound.acl` 权限 `0640`，属主和组为 `root:fsccss`。`managed.json` 权限 `0600`。配置中保存可直接使用的密码。
+- SS 提供通用代理能力，服务按部署 IP 的地址族监听所有本地地址。出站 ACL 限制回环、常见内网、元数据地址和配置的 VPS IP。SSH 的 Claude 域名白名单只用于 SSH 节点。程序拒绝接管非托管同名服务或已被修改的托管文件。
+- 卸载只撤销部署时记录的新增 firewalld 规则，保留已有规则、`fsccss` 系统账号和 SSH 节点。若防火墙规则无法清理，先恢复 firewalld 再重试。云安全组需另行清理。
+
+### SSH
+
+以后可以直接输入 `fscc`，选择已保存的节点。SSH 隧道随本次会话启停，使用专属的本地 Unix 套接字。连接时由本机 OpenSSH 询问私钥口令。服务器主机密钥变更时会拒绝连接，请通过独立可信渠道核实新密钥，再通过 VPS 上的 `fscc server show` 获取新地址，用 `fscc add vps --replace` 更新节点。
 
 启用 SELinux 时，脚本在替换或回滚文件后使用 `restorecon` 按本机策略恢复文件标签。系统有 `matchpathcon` 时还会校验标签。脚本不会关闭 SELinux。若启用 FIPS 或 SSH 策略不接受 Ed25519，部署会停止。AlmaLinux 8 的服务还可能在启动时通过 `CRYPTO_POLICY` 覆盖设置，须以实际连接结果为准。参考 [OpenSSH 和 FIPS 限制](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/htmlsingle/securing_networks/index)、[EL8 和 EL9 的策略差异](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/considerations_in_adopting_rhel_9/assembly_security_considerations-in-adopting-rhel-9) 和 [SELinux 文件标签](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/using_selinux/troubleshooting-problems-related-to-selinux_using-selinux)。
 
-### 部署范围与恢复
+#### SSH 部署范围与恢复
 
-- 脚本新增受限系统账号 `fsccproxy`，仅允许专用公钥。它保留原有 SSH 端口，在 `/etc/ssh/sshd_config` 末尾管理一个 `Match User fsccproxy` 区块。授权文件为 `/etc/ssh/fsccproxy.keys`。不会对外开放 SOCKS 端口，不更改防火墙。
+- 脚本新增受限系统账号 `fsccproxy`，仅允许专用公钥。它保留原有 SSH 端口，在 `/etc/ssh/sshd_config` 末尾管理一个 `Match User fsccproxy` 区块。授权文件为 `/etc/ssh/fsccproxy.keys`。SSH 隧道不开放公网 SOCKS 端口。
 - 仅允许通过 SSH 转发到 `api.anthropic.com`、`claude.ai`、`claude.com`、`platform.claude.com` 的 443 端口。该账号不支持 Shell、SFTP、反向转发。WebFetch、GitHub、第三方 MCP 等其他目标默认受限。参见 [OpenSSH 转发设置](https://man.openbsd.org/sshd_config#PermitOpen) 和 [Claude Code 网络要求](https://code.claude.com/docs/en/network-config)。
 - 若 VPS 已有同名非托管账号，脚本会拒绝接管。默认只允许一台 Mac 的专用公钥。更换前先确认新公钥，部署时加 `--replace-key` 会替换旧授权，已有 SSH 连接不会立刻中断。
 - 脚本用 `sshd -t` 和 `sshd -T` 验证候选配置，修改配置前备份到 `/etc/ssh/sshd_config.fscc-backup-*`，在需要时重载 AlmaLinux 的 `sshd.service` 或 Ubuntu / Debian 的 `ssh.service`。若重载失败，尝试恢复原配置和授权。已创建的受限用户会保留，方便重试。
@@ -204,7 +265,7 @@ socks5h://alice:password@[2001:db8::10]:1080
 2. [Claude Code 支持 HTTP(S) 代理](https://code.claude.com/docs/en/network-config)。每个会话独占一个随机回环端口及随机凭据，把 HTTP CONNECT 转发给 SOCKS5。直接 HTTP、UDP、SOCKS4、无认证接入本地转发端口和认证降级均会失败。
 3. 启动前先做 SOCKS5 握手、认证与目标连接预检。预检失败就不会启动 Claude。运行中节点不可用时，新请求返回错误或超时，不切换节点、不尝试直连。Claude 可能重试同一节点，网络恢复后可继续使用。SSH 进程退出时，fscc 会结束受限会话。已有连接的断开时间取决于 TCP 超时。
 4. 新会话通过环境变量与私有临时 `--settings` 文件覆盖大小写 HTTP(S) 代理及 `NO_PROXY`。Claude 使用现有登录与项目设置。启动器关闭非必要通信和共享后台代理。正常退出时删除临时设置。已有的 Claude、IDE、浏览器和系统服务不受控制。
-5. macOS `sandbox-exec` 限制 Claude 及其子进程，只允许连到本次回环 TCP 端口。沙箱还限制读取节点文件、路由表、常用 Wi-Fi 配置和部分系统网络服务。它无法让全部 macOS API 统一报告「离线」，也不构成虚拟机级别的隔离。依赖本地监听、SSH、调试端口、OAuth 浏览器回调或额外 IPC 的工具可能不可用。建议事先完成 Claude 登录。
+5. macOS `sandbox-exec` 限制 Claude 及其子进程，只允许连到本次回环 TCP 端口。沙箱还限制读取节点文件、专用私钥、路由表、常用 Wi-Fi 配置和部分系统网络服务。它无法让全部 macOS API 统一报告「离线」，也不构成虚拟机级别的隔离。依赖本地监听、SSH、调试端口、OAuth 浏览器回调或额外 IPC 的工具可能不可用。建议事先完成 Claude 登录。
 6. 不读取系统代理、不调用 Surge 管理命令。物理网卡绑定有助于独立路由，但不能保证绕过系统级 Network Extension、透明接管或代理服务端的分流。若有严格出口要求，需要结合目标节点的访问记录核对。这个程序不会自动更改 Surge 或系统路由。
 
 ## 构建、测试和终端入口
@@ -216,6 +277,9 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 bash tests/install.sh
 python3 -B tests/deploy_server.py
+python3 -B tests/ss_binary.py
+python3 -B tests/ss_service.py
+python3 -B tests/ss_cli.py
 python3 -B tests/wecom.py  # 模拟企业微信接口，不发送真实消息
 python3 -B tests/ssh_e2e.py  # 可选，需要 Homebrew libssh
 ./target/release/fscc --help
@@ -223,7 +287,7 @@ python3 -B tests/ssh_e2e.py  # 可选，需要 Homebrew libssh
 
 `bash tests/install.sh` 在临时目录里检查安装和更新，不读取真实代理配置。
 
-本地服务端单元测试使用临时 SSH 配置和真实 OpenSSH 解析器，模拟系统账号、systemd、SELinux 和 FIPS。GitHub Actions 在一次性 AlmaLinux 8、9、10 容器内测试 SSH 认证和转发，使用本地 sshd 模拟服务重载。容器不运行完整 systemd，未验证宿主机 SELinux 强制策略。
+本地服务端单元测试使用临时目录和模拟服务。GitHub Actions 在断网的 AlmaLinux 8、9、10 临时容器中测试 SSH 和 SS，使用本地 sshd 和预先校验的 Shadowsocks 程序验证 TCP、UDP 转发和访问限制。容器不运行完整 systemd，无法验证宿主机 SELinux 强制策略。两个容器测试只可在隔离环境中运行。
 
 在 Apple Silicon macOS 26 上验证。测试使用真实 Seatbelt 沙箱、本机模拟 SOCKS5 和 Python 3 替身，无需外网或 Claude 账号。运行时需要本机的 `/usr/bin/sandbox-exec` 和 PATH 中的 `claude`。若沙箱不可用，启动器不会降级为直接执行。
 

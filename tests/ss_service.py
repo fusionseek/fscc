@@ -120,6 +120,16 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.ports, self.original)
         self.assertFalse(any(path.exists() for path in server.ss_files()))
 
+    def test_respect_existing_port_ranges(self):
+        self.original.update({("runtime", "8300-8500/tcp"), ("permanent", "8387-8390/udp")})
+        self.ports = self.original.copy()
+        self.manage()
+        self.assertEqual(server.ss_load()[0]["rules"], [])
+        self.manage("uninstall")
+        self.assertEqual(self.ports, self.original)
+        self.assertFalse(any("--add-port=" in cmd[-1] or "--remove-port=" in cmd[-1]
+                             for cmd in self.commands))
+
     def test_partial_firewall_failure_rolls_back_new_service_only(self):
         self.fail_once = "--add-port=8388/udp"
         with self.assertRaisesRegex(RuntimeError, "simulated failure"):
