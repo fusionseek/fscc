@@ -1,10 +1,15 @@
 """Synthetic ZIP CLI tests. Never use a real VPS or Webhook."""
+import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 from pathlib import Path
+import struct
 import unittest
+from urllib.parse import urlsplit
+import zlib
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("deployment", Path(__file__).resolve().parents[1] / "deploy-server.py")
@@ -50,7 +55,8 @@ class ZipCli(unittest.TestCase):
             args = self.parse(*prefix, "--port", "2222", "--wecom-zip")
             files = server.existing_bundle(args, "sshd.service", False)
             self.assertEqual((args.host, args.port), (HOST, 2222))
-            self.assertEqual(set(files), {"fscc.txt", "shadowsocks.json", "surge.conf"})
+            self.assertEqual(set(files), {"fscc.txt", "shadowsocks.json", "surge.conf",
+                                          "shadowrocket.txt", "shadowrocket.png"})
             self.assertEqual(files["fscc.txt"], (URI + "\n").encode())
             self.assertEqual(json.loads(files["shadowsocks.json"]),
                              dict(server=HOST, server_port=18443, password=CONFIG["password"],
@@ -59,6 +65,43 @@ class ZipCli(unittest.TestCase):
             self.assertEqual(files["surge.conf"].decode(),
                              "[Proxy]\n" + server.ss_output(HOST, CONFIG) + "\n\n[Rule]\nFINAL,FSCC-SS\n")
         self.ss_install.assert_not_called()
+
+    def test_shadowrocket_link_round_trips_the_inner_base64_key(self):
+        password = base64.b64encode(b"\xfb\xff" * 16).decode("ascii")
+        self.assertTrue(set("+/=").issubset(password))
+        for host, port in (("203.0.113.1", 8388), ("2001:db8:abce:ffff:affe:dbab:eeee:ffff", 65535)):
+            config = server.ss_config(host, port, password)
+            files = server.client_files(URI, host, config)
+            text = files["shadowrocket.txt"].decode("ascii")
+            self.assertRegex(text, r"\Ass://[A-Za-z0-9_-]+@[^ \n]+#FSCC-SS\n\Z")
+            parsed = urlsplit(text[:-1])
+            self.assertEqual((parsed.hostname, parsed.port), (host, port))
+            credentials = base64.urlsafe_b64decode(parsed.username + "===")
+            self.assertEqual(credentials.decode("ascii"), "2022-blake3-aes-256-gcm:" + password)
+            self.assertIn("%3D@", server.ss_output(host, config, uri=True))
+            self.assertNotEqual(text[:-1], server.ss_output(host, config, uri=True))
+
+    def test_png_matches_reference_symbols(self):
+        # Compare the unscaled PNG modules with independent python-qrcode 7.4.2
+        # byte-mode symbols (version 9, level M, mask 2) without a CI dependency.
+        password = base64.b64encode(b"\xfb\xff" * 16).decode("ascii")
+        samples = [
+            ("203.0.113.1", "96e729e26ba0d6648e7cef593093e3953d23f1d16c75871e090aafc6637cf5a9"),
+            ("2001:db8:abce:ffff:affe:dbab:eeee:ffff", "d084f9de750a913c31362b247db735480bbcc8ad8bf04462e2b7c9b615616b73"),
+        ]
+        for host, expected in samples:
+            png = server.client_files(URI, host, server.ss_config(host, 65535, password))["shadowrocket.png"]
+            self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(struct.unpack(">II", png[16:24]), (610, 610))
+            size = int.from_bytes(png[33:37], "big")
+            self.assertEqual(png[37:41], b"IDAT")
+            raw = zlib.decompress(png[41:41 + size])
+            self.assertEqual(len(raw), 611 * 610)
+            points = range(45, 570, 10)
+            bits = bytes(raw[y * 611 + 1 + x] == 0 for y in points for x in points)
+            self.assertEqual(hashlib.sha256(bits).hexdigest(), expected)
+        with self.assertRaises(ValueError):
+            server.qr_png(b"x" * 181)
 
     def test_missing_deployments_never_trigger_an_incomplete_bundle(self):
         self.ss_load.return_value = None

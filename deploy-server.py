@@ -20,6 +20,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tarfile
@@ -28,8 +29,9 @@ import time
 from urllib.parse import quote, urljoin, urlsplit
 import warnings
 import zipfile
+import zlib
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 LANGUAGE = "en"
 USER = "fsccproxy"
 OWNER = "fscc-managed-v1"
@@ -1154,7 +1156,144 @@ def ss_manage(args, selinux):
     raise ValueError("Unknown Shadowsocks command.")
 
 
+def shadowrocket_uri(host, config):
+    # Shadowrocket may treat %2B, %2F and %3D as literal password characters.
+    # Limit this compatibility encoding to its own exports. Keep --uri as SIP002.
+    credentials = (SS_METHOD + ":" + config["password"]).encode("ascii")
+    userinfo = base64.urlsafe_b64encode(credentials).decode("ascii").rstrip("=")
+    return "ss://{}@{}#FSCC-SS".format(userinfo, authority(host, config["server_port"]))
+
+
+# QR Model 2, version 9, error correction M, byte mode. Its 180-byte capacity
+# covers the longest supported single-key link, including bracketed IPv6.
+# A fixed symbol size avoids external generators or installing packages as root.
+def qr_words(payload):
+    require(0 < len(payload) <= 180, "Unsupported Shadowrocket link length.")
+    # Four mode bits, eight length bits, byte data and four terminator bits.
+    framed = bytes.fromhex("4{:02x}{}0".format(len(payload), payload.hex()))
+    data = (framed + b"\xec\x11" * 91)[:182]
+    blocks = [data[i:j] for i, j in ((0, 36), (36, 72), (72, 108), (108, 145), (145, 182))]
+
+    # Each block carries 22 Reed-Solomon parity bytes over the QR field.
+    def mul(a, b):
+        product = 0
+        while b:
+            if b & 1:
+                product ^= a
+            a = (a << 1) ^ (0x11d if a & 128 else 0)
+            b >>= 1
+        return product
+
+    generator = [1]
+    root = 1
+    for _ in range(22):
+        shifted = [0] + [mul(v, root) for v in generator]
+        generator = [a ^ b for a, b in zip(generator + [0], shifted)]
+        root = mul(root, 2)
+
+    def parity(block):
+        remainder = [0] * 22
+        for v in block:
+            lead = remainder[0] ^ v
+            remainder = [x ^ mul(lead, y) for x, y in zip(remainder[1:] + [0], generator[1:])]
+        return remainder
+
+    def interleave(parts):
+        return bytes(block[i] for i in range(max(map(len, parts))) for block in parts if i < len(block))
+
+    return interleave(blocks) + interleave([parity(block) for block in blocks])
+
+
+def qr_penalty(matrix):
+    # Prefer short runs and balanced symbols. Penalize solid squares and
+    # patterns that can be mistaken for a fourth finder by a phone camera.
+    size = len(matrix)
+    score = 10 * (abs(20 * sum(map(sum, matrix)) - 10 * size * size) // (size * size))
+    for row in list(matrix) + list(zip(*matrix)):
+        bits = "".join("1" if bit else "0" for bit in row)
+        score += sum(len(run) - 2 for run in re.findall("0{5,}|1{5,}", bits))
+        score += 40 * (bits.count("00001011101") + bits.count("10111010000"))
+    for top, bottom in zip(matrix, matrix[1:]):
+        score += 3 * sum(top[i] == top[i+1] == bottom[i] == bottom[i+1] for i in range(size-1))
+    return score
+
+
+def qr_matrix(payload):
+    size = 53
+    grid = [[None] * size for _ in range(size)]
+    for i in range(size):
+        grid[6][i] = grid[i][6] = i % 2 == 0
+
+    def target(x, y, radius, white_rings):
+        for row in range(max(0, y-radius), min(size, y+radius+1)):
+            for col in range(max(0, x-radius), min(size, x+radius+1)):
+                grid[row][col] = max(abs(col-x), abs(row-y)) not in white_rings
+
+    for x, y in ((3, 3), (49, 3), (3, 49)):
+        target(x, y, 4, (2, 4))
+    for x, y in ((6, 26), (26, 6), (26, 26), (26, 46), (46, 26), (46, 46)):
+        target(x, y, 2, (1,))
+    for i in range(18):
+        x, y = size - 11 + i % 3, i // 3
+        grid[y][x] = grid[x][y] = (0x09a99 >> i) & 1  # Version 9 information
+    grid[size-8][8] = True
+
+    # Each of the 15 format bits appears twice. Reserve both copies before
+    # traversing data columns from the lower right, skipping the timing column.
+    fmt_a = [(8, i) for i in (0, 1, 2, 3, 4, 5, 7, 8)] + [(i, 8) for i in (7, 5, 4, 3, 2, 1, 0)]
+    fmt_b = [(size-1-i, 8) for i in range(8)] + [(8, size-7+i) for i in range(7)]
+    for x, y in fmt_a + fmt_b:
+        grid[y][x] = False
+    coords = []
+    for pair, right in enumerate(range(size-1, 0, -2)):
+        if right <= 6:
+            right -= 1
+        for y in (range(size) if pair % 2 else reversed(range(size))):
+            coords.extend((x, y) for x in (right, right-1) if grid[y][x] is None)
+    bits = "".join("{:08b}".format(word) for word in qr_words(payload))
+    require(len(bits) == len(coords), "Invalid QR symbol size.")
+
+    masks = (lambda x, y: (x+y) % 2, lambda x, y: y % 2, lambda x, y: x % 3,
+             lambda x, y: (x+y) % 3, lambda x, y: (y//2+x//3) % 2,
+             lambda x, y: (x*y) % 2 + (x*y) % 3, lambda x, y: ((x*y) % 2 + (x*y) % 3) % 2,
+             lambda x, y: ((x+y) % 2 + (x*y) % 3) % 2)
+    # Format codewords for level M and mask indices 0..7.
+    formats = (0x5412, 0x5125, 0x5e7c, 0x5b4b, 0x45f9, 0x40ce, 0x4f97, 0x4aa0)
+
+    def masked(mask, fmt):
+        matrix = [row[:] for row in grid]
+        for i, ((x, y), (u, v)) in enumerate(zip(fmt_a, fmt_b)):
+            matrix[y][x] = matrix[v][u] = (fmt >> i) & 1
+        for (x, y), bit in zip(coords, bits):
+            matrix[y][x] = (bit == "1") ^ (mask(x, y) == 0)
+        return matrix
+
+    return min((masked(mask, fmt) for mask, fmt in zip(masks, formats)), key=qr_penalty)
+
+
+def qr_png(payload):
+    # Grayscale, nearest-neighbor scaling and four clear modules on every side.
+    matrix = qr_matrix(payload)
+    scale, border = 10, 4
+    width = (len(matrix) + 2 * border) * scale
+    margin = b"\xff" * (scale * border)
+    blank = (b"\0" + b"\xff" * width) * (border * scale)
+    rows = bytearray(blank)
+    for row in matrix:
+        pixels = b"".join((b"\0" if bit else b"\xff") * scale for bit in row)
+        rows.extend((b"\0" + margin + pixels + margin) * scale)
+    rows.extend(blank)
+
+    def chunk(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+    header = struct.pack(">IIBBBBB", width, width, 8, 0, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
 def client_files(uri, host, config):
+    link = shadowrocket_uri(host, config).encode("ascii")
     # Export only the client settings. server.json also contains the bind address and ACL.
     client = {"server": host, "server_port": config["server_port"],
               "method": SS_METHOD, "password": config["password"],
@@ -1162,6 +1301,8 @@ def client_files(uri, host, config):
     return {
         "fscc.txt": (uri + "\n").encode("ascii"),
         "shadowsocks.json": ss_json(client),
+        "shadowrocket.txt": link + b"\n",
+        "shadowrocket.png": qr_png(link),
         "surge.conf": ("[Proxy]\n" + ss_output(host, config) + "\n\n[Rule]\nFINAL,FSCC-SS\n").encode("ascii"),
     }
 
@@ -1189,8 +1330,8 @@ def existing_bundle(args, unit, selinux):
 
 def zip_option(group):
     group.add_argument("--wecom-zip", action="store_true",
-                       help=msg("Send fscc, Shadowsocks and Surge client settings in a password-protected ZIP",
-                                "将 fscc、Shadowsocks 和 Surge 客户端配置打包成加密 ZIP 发送到企业微信"))
+                       help=msg("Send fscc, Shadowsocks, Surge and Shadowrocket in an encrypted ZIP",
+                                "将 fscc、Shadowsocks、Surge 和小火箭配置打包成加密 ZIP 发送到企业微信"))
 
 
 def address_options(parser, legacy=False):

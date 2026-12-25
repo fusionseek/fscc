@@ -2,24 +2,24 @@
 
 `fscc` 在 macOS 上让 Claude Code 通过指定的 SSH 或 SOCKS5 节点联网。代理失效时拒绝直连。每次启动只限制本次前台会话及子进程，保留原有 Claude 登录信息和系统代理设置。
 
-**从 0.4.0 起，`fscc server deploy` 默认在 VPS 部署两项独立服务。** SSH 节点供 Claude Code 使用。Shadowsocks（SS）供 Surge 使用，首次默认监听 **TCP 和 UDP 8388**。只需要 SSH 时请加 `--ssh-only`。程序不会自动修改 Surge 配置。
+**从 0.4.0 起，`fscc server deploy` 默认在 VPS 部署两项独立服务。** SSH 节点供 Claude Code 使用。Shadowsocks（SS）供 Surge 和小火箭（Shadowrocket）使用，首次默认监听 **TCP 和 UDP 8388**。只需要 SSH 时请加 `--ssh-only`。程序不会自动修改 Surge 配置。
 
-[下载 Linux 单文件](https://github.com/fusionseek/fscc/releases/download/v0.5.0/fscc) · [核对 SHA-256](https://github.com/fusionseek/fscc/releases/download/v0.5.0/SHA256SUMS) · [查看服务端源码](deploy-server.py)
+[下载 Linux 单文件](https://github.com/fusionseek/fscc/releases/download/v0.6.0/fscc) · [核对 SHA-256](https://github.com/fusionseek/fscc/releases/download/v0.6.0/SHA256SUMS) · [查看服务端源码](deploy-server.py)
 
 | 目标 | 从这里开始 |
 | --- | --- |
 | 在 Mac 上管理自己的 VPS | [安装 Mac 客户端](#在-mac-上安装)，然后[远程部署](#从-mac-远程部署) |
 | 在 VPS 控制台部署 | [下载 Linux 单文件](#在-linux-vps-上直接部署) |
-| 已有 SSH 节点，只给 Surge 补装 SS | [单独部署和管理 Shadowsocks](#单独部署和管理-shadowsocks) |
+| 已有 SSH 节点，给 Surge 或小火箭补装 SS | [单独部署和管理 Shadowsocks](#单独部署和管理-shadowsocks) |
 | 已有 SOCKS5 代理 | [直接添加节点](#使用普通-socks5-节点) |
 
-要在 VPS 导出加密配置包，先[升级 Linux 版](#在-linux-vps-上直接部署)。若 SSH、Shadowsocks 均已部署，直接运行下面的命令。
+**0.6.0 的加密 ZIP 新增小火箭链接和二维码。** 若 SSH 和 SS 均已部署，只需[升级 VPS 上的 Linux 单文件](#在-linux-vps-上直接部署)并重新导出，无需重新部署或更换密码。
 
 ```bash
 fscc server show --wecom-zip
 ```
 
-只有 SSH 时改用 `fscc server ss deploy --wecom-zip`。按提示输入两次 ZIP 密码和一次企业微信机器人地址，发送成功后群里会收到含三份客户端配置的 `fscc.zip`。详见[加密 ZIP](#加密-zip)。
+只有 SSH 时改用 `fscc server ss deploy --wecom-zip`。按提示输入两次 ZIP 密码和一次企业微信机器人地址，群里收到的 `fscc.zip` 包含五个文件。详见[解压与导入](#加密-zip)。
 
 ## 在 Mac 上安装
 
@@ -31,7 +31,7 @@ cd fscc
 ./install.sh
 ```
 
-新开一个 zsh 终端，输入 `fscc --version` 应看到 `fscc 0.5.0`。使用 Claude 前请安装 Claude Code，确保 `claude` 在 PATH 中并完成登录。
+新开一个 zsh 终端，输入 `fscc --version` 应看到 `fscc 0.6.0`。使用 Claude 前请安装 Claude Code，确保 `claude` 在 PATH 中并完成登录。
 
 安装器按 Cargo.lock 编译，将可执行文件复制到 `~/.local/bin/fscc`，再更新 `~/.zshrc` 中的 fscc 入口。设置了 `ZDOTDIR` 时使用该目录的 `.zshrc`。重复安装不会新增重复入口。安装完成后可移动源码目录。
 
@@ -94,7 +94,7 @@ Mac 上 `server deploy` 和所有 `server ss` 命令共用以下 SSH 管理参�
   set -eu
   tmp=$(mktemp -d)
   cd "$tmp"
-  base=https://github.com/fusionseek/fscc/releases/download/v0.5.0
+  base=https://github.com/fusionseek/fscc/releases/download/v0.6.0
   curl -fsSL --proto '=https' --proto-redir '=https' "$base/fscc" -o fscc
   curl -fsSL --proto '=https' --proto-redir '=https' "$base/SHA256SUMS" -o SHA256SUMS
   sha256sum -c SHA256SUMS
@@ -135,7 +135,7 @@ fscc run vps
 
 ## 单独部署和管理 Shadowsocks
 
-已有 SSH 节点时，升级到 0.5.0 后直接补装 SS。此操作不需要 `fscc keygen`，不会读写 Mac 节点配置或改动 SSH 授权。下面的命令在 Mac 和 VPS 上任选一处执行。Mac 上可追加 SSH 管理参数，Linux 本机请使用 root 身份。
+已有 SSH 节点时，可直接补装 SS。此操作不需要 `fscc keygen`，不会读写 Mac 节点配置或改动 SSH 授权。下面的命令在 Mac 和 VPS 上任选一处执行。Mac 上可追加 SSH 管理参数，Linux 本机请使用 root 身份。
 
 ```bash
 fscc server ss deploy --host 203.0.113.10 --check
@@ -180,7 +180,7 @@ aarch64 使用 `shadowsocks-v1.25.0.aarch64-unknown-linux-musl.tar.xz`。在线�
 
 ### 加密 ZIP
 
-Linux 版从 0.5.0 起支持 `--wecom-zip`。请在 VPS 的可信交互终端执行，选择符合当前部署情况的一条命令。Mac 端无需额外操作，发送时默认不会打印 SSH 地址或 SS 密码。
+Linux 版从 0.5.0 起支持 `--wecom-zip`，0.6.0 在保留原有三个文件的基础上新增两个小火箭文件。请在 VPS 的可信交互终端执行，选择符合当前部署情况的一条命令。Mac 端无需额外操作，发送时默认不会打印 SSH 地址或 SS 密码。
 
 | VPS 现状 | 以 root 身份执行 |
 | --- | --- |
@@ -199,8 +199,19 @@ Linux 版从 0.5.0 起支持 `--wecom-zip`。请在 VPS 的可信交互终端执
 | `fscc.txt` | 一行 `fscc+ssh://` 地址。在已持有对应私钥的 Mac 上执行 `fscc add vps --stdin < fscc.txt`，再运行 `fscc doctor vps` |
 | `shadowsocks.json` | 供 `sslocal -c shadowsocks.json` 使用，客户端 SOCKS 默认监听 `127.0.0.1:1080` |
 | `surge.conf` | 独立配置，启用后默认流量通过 `FSCC-SS`。如需保留现有分流策略，只复制 `[Proxy]` 下的节点行 |
+| `shadowrocket.txt` | 小火箭可粘贴导入的单行链接 |
+| `shadowrocket.png` | 小火箭可扫描的二维码 |
 
-只发往可信的私密群。解压后的 SS 和 Surge 文件包含可直接使用的代理密码，泄露后请执行 `fscc server ss rotate --yes` 并更新各客户端。
+#### 在 iPhone 上导入小火箭
+
+解压后任选一种方式。两份文件指向同一条 `ss://` 链接，导入一次即可。确认节点地址和端口后，在小火箭中选择 `FSCC-SS` 并测试连接。
+
+- 如果在 **iPhone** 上解压，打开 `shadowrocket.txt`，复制整行链接，回到小火箭确认导入。若未弹出提示，可使用首页的粘贴功能。
+- 如果在**另一台可信设备**上解压，打开 `shadowrocket.png`，用小火箭的扫码功能扫描屏幕上的二维码。
+
+二维码在 VPS 内存中生成，不增加运行依赖，也不调用外部生成服务。为适配[小火箭对百分号转义的解析差异](https://github.com/MHSanaei/3x-ui/issues/7146)，这两份文件使用 Base64URL 编码的用户信息。`fscc server ss show --uri` 仍按 [SIP002](https://shadowsocks.org/doc/sip002.html) 输出标准链接。
+
+**小火箭链接和二维码、SS 与 Surge 配置都含完整 SS 密码。** 只向可信私密群发包，勿上传到在线解码网站或公开分享截图。若密码泄露，请执行 `fscc server ss rotate --yes` 并重新导出，更新各客户端。
 
 ### 旧版文本消息
 
@@ -310,6 +321,7 @@ python3 -B tests/ss_service.py
 python3 -B tests/ss_cli.py
 python3 -B tests/zip_memory.py
 python3 -B tests/zip_cli.py
+python3 -B tests/qr_check.py  # 可选，需 macOS、Swift 和 Vision
 python3 -B tests/wecom_zip.py
 python3 -B tests/wecom.py  # 模拟企业微信接口，不发送真实消息
 python3 -B tests/ssh_e2e.py  # 可选，需要 Homebrew libssh
@@ -317,6 +329,8 @@ python3 -B tests/ssh_e2e.py  # 可选，需要 Homebrew libssh
 ```
 
 `bash tests/install.sh` 在临时目录里检查安装和更新，不读取真实代理配置。
+
+`qr_check.py` 使用 macOS Vision 离线识别测试 ZIP 解压后的二维码，逐字节核对其内容和文本链接。此检查不覆盖 iPhone 实机导入或联网。
 
 本地服务端单元测试使用临时目录和模拟服务。GitHub Actions 在断网的 AlmaLinux 8、9、10 临时容器中测试 SSH 和 SS，使用本地 sshd 和预先校验的 Shadowsocks 程序验证 TCP、UDP 转发和访问限制。还会从实际部署中生成、解密测试 ZIP，并用其中的 JSON 启动 sslocal。容器不运行完整 systemd，无法验证宿主机 SELinux 强制策略。两个容器测试只可在隔离环境中运行。
 

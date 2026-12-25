@@ -177,7 +177,7 @@ def run_test(tmp):
               "joint deploy did not activate SS")
         surge = ss.capture(server, "ss", "show", "--surge")
         check(", 203.0.113.1, {}, ".format(SS_PORT) in surge, "incorrect joint Surge endpoint")
-        # Capture only ciphertext. Keep all three client configurations inside this test.
+        # Capture only ciphertext. Keep all five client files inside this test.
         reader = ss.load("zip_memory", "/src/tests/zip_memory.py")
         sent = []
         server.read_wecom_key = lambda: "mock-robot-only"
@@ -189,7 +189,8 @@ def run_test(tmp):
             output = ss.capture(server, *action, "--wecom-zip")
             check(not output and len(sent) == 1, "incorrect ZIP delivery count or unexpected stdout")
             files = reader.read_memory(sent.pop(), "mock-password-only")
-            check(set(files) == {"fscc.txt", "shadowsocks.json", "surge.conf"}, "unexpected ZIP members")
+            check(set(files) == {"fscc.txt", "shadowsocks.json", "surge.conf", "shadowrocket.txt",
+                                 "shadowrocket.png"}, "unexpected ZIP members")
             check(files["fscc.txt"].decode() == deployed_uri, "wrong fscc import URI")
             settings = json.loads(files["shadowsocks.json"])
             check(settings["server"] == "203.0.113.1" and settings["server_port"] == SS_PORT
@@ -198,6 +199,13 @@ def run_test(tmp):
                   and "acl" not in settings, "wrong SS client settings")
             check(files["surge.conf"].decode() == "[Proxy]\n" + surge + "\n[Rule]\nFINAL,FSCC-SS\n",
                   "wrong Surge settings")
+            credentials = (settings["method"] + ":" + settings["password"]).encode("ascii")
+            userinfo = base64.urlsafe_b64encode(credentials).rstrip(b"=")
+            endpoint = ("@203.0.113.1:%d#FSCC-SS\n" % SS_PORT).encode("ascii")
+            check(files["shadowrocket.txt"] == b"ss://" + userinfo + endpoint,
+                  "wrong Shadowrocket link")
+            check(files["shadowrocket.png"].startswith(b"\x89PNG\r\n\x1a\n"),
+                  "missing Shadowrocket QR image")
         local = tmp / "sslocal"
         local.write_bytes(server.ss_binary(ss.ARCHIVE, member="sslocal"))
         local.chmod(0o700)
