@@ -116,6 +116,25 @@ def run_test(tmp):
             check(output.getvalue() == expected, "incorrect CLI output or pinned key")
         check(server.existing_account() and server.KEYS.stat().st_mode & 0o777 == 0o644,
               "incorrect account or key permissions")
+
+        def snapshot(path):
+            # Include inode and timestamps to catch rewrites with identical content.
+            stat = path.stat()
+            return stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, path.read_bytes()
+
+        deployed_uri = output.getvalue()
+        original_daemon = daemon
+        before = snapshot(server.CONFIG), snapshot(server.KEYS)
+        for flags in ([], ["--lang", "en"], ["--lang", "zh"]):
+            sys.argv = ["fscc", "server", "show", "--host", "203.0.113.1", "--port", PORT] + flags
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                server.main()
+            check(output.getvalue() == deployed_uri, "server show did not reproduce the deployed URI")
+            check((snapshot(server.CONFIG), snapshot(server.KEYS)) == before,
+                  "server show changed sshd config or authorized keys")
+            check(daemon is original_daemon and daemon.poll() is None, "server show restarted or stopped sshd")
+
         ssh = ["/usr/bin/ssh", "-F", "/dev/null", "-p", PORT, "-i", key, "-o", "BatchMode=yes",
                "-o", "IdentitiesOnly=yes", "-o", "HostKeyAlgorithms=ssh-ed25519",
                "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
@@ -153,4 +172,4 @@ if __name__ == "__main__":
     version = guard()
     with tempfile.TemporaryDirectory(dir="/tmp") as work:
         run_test(Path(work))
-    print("AlmaLinux {}: deployment, import URI, SSH forwarding and refusals passed".format(version))
+    print("AlmaLinux {}: deployment, read-only show, SSH forwarding and refusals passed".format(version))

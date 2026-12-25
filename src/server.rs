@@ -115,7 +115,7 @@ impl Deploy {
         format!(
             "{sudo}/usr/bin/python3 -I -c 'import sys; data=sys.stdin.buffer.read({size}); \
              len(data)=={size} or sys.exit(1); exec(compile(data, \"fscc\", \"exec\"))' \
-             server deploy --host {} --port {} --key-file -{check}{replace}",
+             server deploy --lang zh --host {} --port {} --key-file -{check}{replace}",
             addr.ip(),
             addr.port()
         )
@@ -250,7 +250,7 @@ mod tests {
         let result = send(cmd, script, "ssh-ed25519 example")?;
         assert_eq!(
             result,
-            "server deploy --host 203.0.113.8 --port 2222 --key-file - --check --replace-key\nssh-ed25519 example\n"
+            "server deploy --lang zh --host 203.0.113.8 --port 2222 --key-file - --check --replace-key\nssh-ed25519 example\n"
         );
         let mut cmd = Process::new("/bin/sh");
         cmd.arg("-c")

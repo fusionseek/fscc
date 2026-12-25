@@ -28,10 +28,30 @@ class CommandTest(unittest.TestCase):
         return output.getvalue()
 
     def test_help_and_version_do_not_require_root(self):
-        self.assertEqual(self.cli_exit(["/tmp/fscc", "--version"], 0), "fscc 0.3.0\n")
+        self.assertEqual(self.cli_exit(["/tmp/fscc", "--version"], 0), "fscc 0.3.1\n")
         for command, expected in [([], "server"), (["server"], "deploy"),
                                   (["server", "deploy"], "--replace-key")]:
-            self.assertIn(expected, self.cli_exit(["fscc"] + command + ["-h"], 0))
+            help_text = self.cli_exit(["fscc"] + command + ["-h"], 0)
+            self.assertIn(expected, help_text)
+            self.assertNotRegex(help_text, r"[^\x00-\x7f]|\*")
+
+    def test_deploy_help_language_is_selected_before_help(self):
+        deploy = ["fscc", "server", "deploy"]
+        chinese = self.cli_exit(deploy + ["--lang", "zh", "--help"], 0)
+        self.assertRegex(chinese, r"[\u4e00-\u9fff]")
+        self.assertIn("--key-file", chinese)
+        for flags in ([], ["--lang", "en"]):
+            english = self.cli_exit(deploy + flags + ["--help"], 0)
+            self.assertNotRegex(english, r"[^\x00-\x7f]|\*")
+            self.assertIn("--lang", english)
+            self.assertIn("--key-file", english)
+        self.cli_exit(deploy + ["--lang", "invalid"], 2)
+
+    def test_show_has_no_mutating_flags(self):
+        command = ["fscc", "server", "show"]
+        self.assertIn("--port", self.cli_exit(command + ["--help"], 0))
+        for flags in [["--replace-key"], ["--key-file", "x"], ["--check"]]:
+            self.cli_exit(command + flags, 2)
 
     def test_no_implicit_deployment_for_release_or_malformed_commands(self):
         for command in [[], ["server"], ["deploy"], ["--check"], ["server", "--check"],
@@ -97,9 +117,10 @@ class DeployTest(unittest.TestCase):
         patches = [
             patch.multiple(server, CONFIG=self.sshd, KEYS=self.authorized, OS_RELEASE=self.release,
                            SELINUX_FLAG=self.selinux, FIPS_FLAG=self.fips,
-                           run=simulated, existing_account=lambda: self.account, note=lambda _: None),
+                           run=simulated, existing_account=lambda: self.account),
             patch.dict(os.environ, {"SSH_CONNECTION": ""}),
             patch("sys.stdin", io.StringIO()),
+            patch("sys.stderr", io.StringIO()),
         ]
         for p in patches:
             p.start()
@@ -209,10 +230,53 @@ class DeployTest(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(server.sys, "argv", ["fscc", "server", "deploy"] + flags), \
                 patch("sys.stdin", stdin), patch("sys.stdout", stdout), \
-                patch.object(server, "note", lambda s: print(s, file=stderr)), \
+                patch("sys.stderr", stderr), \
                 patch.object(server, "deploy_as_root", server.deploy):
             server.main()
         return stdout.getvalue(), stderr.getvalue()
+
+    def test_language_affects_prompts_but_not_import_uri(self):
+        os.environ["SSH_CONNECTION"] = "192.0.2.2 50123 203.0.113.8 2222"
+        answers = "\n\n" + self.key.with_suffix(".pub").read_text()
+        uris = []
+        for flags in ([], ["--lang", "en"], ["--lang", "zh"]):
+            with self.subTest(flags=flags):
+                stdout, preflight = self.run_cli(flags + ["--check"], answers, True)
+                self.assertEqual(stdout, "")
+                uri, success = self.run_cli(flags, answers, True)
+                self.assertRegex(uri, r"^fscc\+ssh://fsccproxy@203\.0\.113\.8:2222\?hostkey=[\w-]{68}\n\Z")
+                uris.append(uri)
+                for messages in (preflight, success):
+                    self.assertIn("[203.0.113.8]", messages)
+                    self.assertIn("[2222]", messages)
+                    self.assertIn("ssh-ed25519", messages)
+                    if "zh" in flags:
+                        self.assertIn("端口", messages)
+                        self.assertIn("公钥", messages)
+                    else:
+                        self.assertNotRegex(messages, r"[^\x00-\x7f]|\*")
+                        self.assertRegex(messages, r"(?i)\bIP\b")
+                        self.assertRegex(messages, r"(?i)\bport\b")
+                        self.assertRegex(messages, r"(?i)public key")
+                if "zh" not in flags:
+                    self.assertRegex(preflight, r"(?i)check|preflight|validat")
+                    self.assertIn("fscc doctor", success)
+        self.assertEqual(len(set(uris)), 1)
+
+    def test_show_only_prints_a_configured_node(self):
+        with patch.object(server.sys, "argv", ["fscc", "server", "show", "--host", self.args.host]):
+            args = server.parse_args()
+        with self.assertRaisesRegex(ValueError, "fscc server deploy"):
+            server.show(args, "sshd.service")
+        self.assertFalse(self.operations or self.account or self.authorized.exists())
+        uri = server.deploy(self.args)
+        self.operations.clear()
+        self.assertEqual(server.show(args, "sshd.service"), uri)
+        self.assertTrue(all(op[0] in (server.SSHD, "/usr/bin/ssh-keygen") or
+                            op[:2] == ("systemctl", "is-active") for op in self.operations))
+        self.authorized.write_bytes(b"")
+        with self.assertRaises(ValueError):
+            server.show(args, "sshd.service")
 
     def test_interactive_ssh_defaults_and_nat_override(self):
         os.environ["SSH_CONNECTION"] = "192.0.2.2 50123 10.0.0.7 2222"

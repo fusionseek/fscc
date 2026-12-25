@@ -2,7 +2,7 @@
 
 `fscc` 在 macOS 上通过指定的 SSH 或 SOCKS5 节点运行 Claude Code。节点不可用时会拒绝直连。它只为本次前台会话和子进程设置限制，保留原有的 Claude 登录信息、系统代理和 Surge 配置。
 
-[下载 Linux 服务端单文件](https://github.com/fusionseek/fscc/releases/download/v0.3.0/fscc) · [核对 SHA-256](https://github.com/fusionseek/fscc/releases/download/v0.3.0/SHA256SUMS) · [查看服务端源码](deploy-server.py)
+[下载 Linux 服务端单文件](https://github.com/fusionseek/fscc/releases/download/v0.3.1/fscc) · [核对 SHA-256](https://github.com/fusionseek/fscc/releases/download/v0.3.1/SHA256SUMS) · [查看服务端源码](deploy-server.py)
 
 ## 在 Mac 上安装
 
@@ -14,7 +14,7 @@ cd fscc
 ./install.sh
 ```
 
-新开一个 zsh 终端，输入 `fscc --version` 应看到 `fscc 0.3.0`。使用 Claude 前请安装 Claude Code，确保 `claude` 在 PATH 中并完成登录。
+新开一个 zsh 终端，输入 `fscc --version` 应看到 `fscc 0.3.1`。使用 Claude 前请安装 Claude Code，确保 `claude` 在 PATH 中并完成登录。
 
 安装器按 Cargo.lock 编译，将可执行文件复制到 `~/.local/bin/fscc`，再更新 `~/.zshrc` 中的 fscc 入口。设置了 `ZDOTDIR` 时使用该目录的 `.zshrc`。重复安装不会新增重复入口。安装完成后可移动源码目录。
 
@@ -70,7 +70,7 @@ fscc keygen
   set -eu
   tmp=$(mktemp -d)
   cd "$tmp"
-  base=https://github.com/fusionseek/fscc/releases/download/v0.3.0
+  base=https://github.com/fusionseek/fscc/releases/download/v0.3.1
   curl -fsSL --proto '=https' --proto-redir '=https' "$base/fscc" -o fscc
   curl -fsSL --proto '=https' --proto-redir '=https' "$base/SHA256SUMS" -o SHA256SUMS
   sha256sum -c SHA256SUMS
@@ -86,7 +86,15 @@ fscc keygen
 fscc server deploy
 ```
 
-确认 Mac 可访问的公网 IP 和端口，按提示粘贴公钥。服务器有 NAT 映射时需要填写外部 IP 和端口。若 root 的 PATH 不包含 `/usr/local/bin`，可使用 `/usr/local/bin/fscc server deploy`。以普通账号登录时可使用 `sudo /usr/local/bin/fscc server deploy`。
+Linux 版默认显示纯英文提示，适合无法显示汉字的 VPS 网页控制台。支持中文的终端可用 `fscc server deploy --lang zh`。语言只影响提示和帮助，地址始终是同一行 ASCII 文本。
+
+| 屏幕提示 | 输入内容 |
+| --- | --- |
+| `VPS public IP address` | Mac 连接 VPS 时使用的数字 IP |
+| `External SSH port` | SSH 对外端口，通常为 22 |
+| `Paste the full ssh-ed25519 public key` | Mac 上 `fscc keygen` 输出的整行公钥 |
+
+方括号中有默认值时，可按回车接受。服务器有 NAT 映射时需要填写外部 IP 和端口。若 root 的 PATH 不包含 `/usr/local/bin`，可使用 `/usr/local/bin/fscc server deploy`。以普通账号登录时可使用 `sudo /usr/local/bin/fscc server deploy`。
 
 也可以在 VPS 用已经上传的公钥预检，确认无误后部署。
 
@@ -102,6 +110,16 @@ fscc add vps     # 提示时粘贴地址，输入不会回显
 fscc doctor vps
 fscc run vps
 ```
+
+### 重新显示节点地址
+
+已在 VPS 上完成部署但没有复制地址时，在 VPS 上以 root 身份运行以下命令。版本 0.3.1 也能读取 0.3.0 部署的节点。
+
+```bash
+fscc server show
+```
+
+它读取现有授权、SSH 配置和当前主机公钥，请确认 Mac 实际访问的公网 IP 和端口。也可以指定 `fscc server show --host 203.0.113.10 --port 22`。该命令无需再次粘贴 Mac 公钥，不写入配置或重载服务。若尚未部署，请先执行 `fscc server deploy`。`--check` 只做预检，不会输出节点地址。
 
 ### 验证与安全限制
 
