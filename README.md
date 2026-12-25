@@ -4,7 +4,7 @@
 
 **从 0.4.0 起，`fscc server deploy` 默认在 VPS 部署两项独立服务。** SSH 节点供 Claude Code 使用。Shadowsocks（SS）供 Surge 使用，首次默认监听 **TCP 和 UDP 8388**。只需要 SSH 时请加 `--ssh-only`。程序不会自动修改 Surge 配置。
 
-[下载 Linux 单文件](https://github.com/fusionseek/fscc/releases/download/v0.4.0/fscc) · [核对 SHA-256](https://github.com/fusionseek/fscc/releases/download/v0.4.0/SHA256SUMS) · [查看服务端源码](deploy-server.py)
+[下载 Linux 单文件](https://github.com/fusionseek/fscc/releases/download/v0.5.0/fscc) · [核对 SHA-256](https://github.com/fusionseek/fscc/releases/download/v0.5.0/SHA256SUMS) · [查看服务端源码](deploy-server.py)
 
 | 目标 | 从这里开始 |
 | --- | --- |
@@ -13,13 +13,13 @@
 | 已有 SSH 节点，只给 Surge 补装 SS | [单独部署和管理 Shadowsocks](#单独部署和管理-shadowsocks) |
 | 已有 SOCKS5 代理 | [直接添加节点](#使用普通-socks5-节点) |
 
-已有 SSH 节点、VPS 控制台无法复制时，先[升级 Linux 版](#在-linux-vps-上直接部署)，然后在 VPS 运行下面的命令。根据提示输入公网 IP 和企业微信机器人 Webhook。**群里会收到可直接使用的代理密码，请只发到可信私密群。**
+要在 VPS 导出加密配置包，先[升级 Linux 版](#在-linux-vps-上直接部署)。若 SSH、Shadowsocks 均已部署，直接运行下面的命令。
 
 ```bash
-fscc server ss deploy --wecom-surge
+fscc server show --wecom-zip
 ```
 
-如果已经部署了 SS，只需运行 `fscc server ss show --wecom-surge` 重发配置。把消息中的整行粘贴到 Surge 的 `[Proxy]` 段。
+只有 SSH 时改用 `fscc server ss deploy --wecom-zip`。按提示输入两次 ZIP 密码和一次企业微信机器人地址，发送成功后群里会收到含三份客户端配置的 `fscc.zip`。详见[加密 ZIP](#加密-zip)。
 
 ## 在 Mac 上安装
 
@@ -31,7 +31,7 @@ cd fscc
 ./install.sh
 ```
 
-新开一个 zsh 终端，输入 `fscc --version` 应看到 `fscc 0.4.0`。使用 Claude 前请安装 Claude Code，确保 `claude` 在 PATH 中并完成登录。
+新开一个 zsh 终端，输入 `fscc --version` 应看到 `fscc 0.5.0`。使用 Claude 前请安装 Claude Code，确保 `claude` 在 PATH 中并完成登录。
 
 安装器按 Cargo.lock 编译，将可执行文件复制到 `~/.local/bin/fscc`，再更新 `~/.zshrc` 中的 fscc 入口。设置了 `ZDOTDIR` 时使用该目录的 `.zshrc`。重复安装不会新增重复入口。安装完成后可移动源码目录。
 
@@ -49,7 +49,7 @@ cd fscc
 AlmaLinux 缺少工具时可在 VPS 以 root 身份安装。
 
 ```bash
-dnf install -y python3 openssh-clients shadow-utils policycoreutils curl
+dnf install -y python3 openssh-clients shadow-utils policycoreutils curl libarchive
 systemctl is-active sshd.service
 ```
 
@@ -94,7 +94,7 @@ Mac 上 `server deploy` 和所有 `server ss` 命令共用以下 SSH 管理参�
   set -eu
   tmp=$(mktemp -d)
   cd "$tmp"
-  base=https://github.com/fusionseek/fscc/releases/download/v0.4.0
+  base=https://github.com/fusionseek/fscc/releases/download/v0.5.0
   curl -fsSL --proto '=https' --proto-redir '=https' "$base/fscc" -o fscc
   curl -fsSL --proto '=https' --proto-redir '=https' "$base/SHA256SUMS" -o SHA256SUMS
   sha256sum -c SHA256SUMS
@@ -130,12 +130,12 @@ fscc run vps
 ### 预检与部分成功
 
 - `--check` 预检所选服务，不创建远程账号、不修改正式服务配置或防火墙、不保存节点、不输出节点 URI 和密码。Mac 首次预检 SSH 时可能提示生成专用密钥。SS 会检查架构、已有安装和端口，默认不下载二进制。预检不验证云安全组和外部可达性。
-- `--ssh-only` 只部署或预检 SSH，不能与 `--ss-port`、`--ss-archive`、`--no-firewall` 或 `--wecom-surge` 一起使用。它不会卸载已部署的 SS。
-- 联合部署先处理 SSH，再处理 SS。**退出码 4** 表示 SSH 已就绪但 SS 失败。SSH 地址仍会输出，Mac 会校验并保存有效节点。检查错误后用 `fscc server ss deploy` 单独重试，无需重新授权 SSH。
+- `--ssh-only` 只部署或预检 SSH，不能与 `--ss-port`、`--ss-archive`、`--no-firewall`、`--wecom-surge` 或 `--wecom-zip` 一起使用。它不会卸载已部署的 SS。
+- 联合部署先处理 SSH，再处理 SS。**退出码 4** 表示 SSH 已就绪但 SS 失败。ZIP 模式不发送文件，也不输出地址。其他模式仍输出 SSH 地址，Mac 会校验并保存有效节点。检查错误后用 `fscc server ss deploy` 单独重试，无需重新授权 SSH。
 
 ## 单独部署和管理 Shadowsocks
 
-已有 SSH 节点时，升级到 0.4.0 后直接补装 SS。此操作不需要 `fscc keygen`，不会读写 Mac 节点配置或改动 SSH 授权。下面的命令在 Mac 和 VPS 上任选一处执行。Mac 上可追加 SSH 管理参数，Linux 本机请使用 root 身份。
+已有 SSH 节点时，升级到 0.5.0 后直接补装 SS。此操作不需要 `fscc keygen`，不会读写 Mac 节点配置或改动 SSH 授权。下面的命令在 Mac 和 VPS 上任选一处执行。Mac 上可追加 SSH 管理参数，Linux 本机请使用 root 身份。
 
 ```bash
 fscc server ss deploy --host 203.0.113.10 --check
@@ -178,17 +178,45 @@ aarch64 使用 `shadowsocks-v1.25.0.aarch64-unknown-linux-musl.tar.xz`。在线�
 
 ## 从 VPS 发送到企业微信
 
-只有 Linux 端支持发送。请在可信交互终端运行，等到隐藏提示后再输入机器人 Webhook 地址或 `key=` 后的值。不要把机器人密钥放进命令行。每次只选择一种发送格式，默认不发送。
+### 加密 ZIP
+
+Linux 版从 0.5.0 起支持 `--wecom-zip`。请在 VPS 的可信交互终端执行，选择符合当前部署情况的一条命令。Mac 端无需额外操作，发送时默认不会打印 SSH 地址或 SS 密码。
+
+| VPS 现状 | 以 root 身份执行 |
+| --- | --- |
+| SSH、SS 都已部署，只需导出 | `fscc server show --wecom-zip` |
+| 已有 SSH，补装 SS 后导出 | `fscc server ss deploy --wecom-zip` |
+| 全新部署两项服务并导出 | `fscc server deploy --wecom-zip` |
+
+`fscc server ss show --wecom-zip` 也能导出同一个文件。只导出时会检查已有 SSH 授权和 SS 配置，不会更改服务或轮换密钥。缺少必要配置时停止，不会发送不完整的压缩包。需要指定地址时使用 `--host` 指定公网 IP，`--port` 指定 SSH 外部端口，部署时可用 `--ss-port` 指定 SS 端口。
+
+1. 按提示确认 VPS 对外地址和 SSH 端口。发送前输入两次 ZIP 密码，再输入企业微信群机器人的 Webhook 地址或 `key=` 后的值。密码与机器人地址均隐藏输入，不支持命令行传入或管道输入。
+2. 程序在内存中使用系统 [libarchive](https://man.archlinux.org/man/archive_write_set_options.3.en) 创建 AES-256 ZIP，验证每个条目的加密标志，再通过同一个机器人上传并发送文件。AlmaLinux 如缺少依赖，可运行 `dnf install -y libarchive`。加密失败时停止，不回退到明文。
+3. 群里收到 `fscc.zip` 后，使用支持 WinZip AES-256 的工具解压。**密码应足够长且独立，通过另一条可信渠道告知收件人。** 文件名可见。ZIP 中不包含机器人地址、解压密码、SSH 私钥或服务端管理文件。
+
+| 文件 | 使用方法 |
+| --- | --- |
+| `fscc.txt` | 一行 `fscc+ssh://` 地址。在已持有对应私钥的 Mac 上执行 `fscc add vps --stdin < fscc.txt`，再运行 `fscc doctor vps` |
+| `shadowsocks.json` | 供 `sslocal -c shadowsocks.json` 使用，客户端 SOCKS 默认监听 `127.0.0.1:1080` |
+| `surge.conf` | 独立配置，启用后默认流量通过 `FSCC-SS`。如需保留现有分流策略，只复制 `[Proxy]` 下的节点行 |
+
+只发往可信的私密群。解压后的 SS 和 Surge 文件包含可直接使用的代理密码，泄露后请执行 `fscc server ss rotate --yes` 并更新各客户端。
+
+### 旧版文本消息
+
+以下选项仍会发送明文。每次只选择一种格式，不添加发送选项时不会联系企业微信。
 
 | VPS 命令 | 发送内容 |
 | --- | --- |
 | `fscc server show --wecom` | 只发送 SSH 服务器公钥的 `hostkey` 值，不能单独导入 |
 | `fscc server show --wecom-uri` | 完整 SSH 地址，包含 VPS IP、端口、转发账号和主机公钥，可导入 Mac |
-| `fscc server ss show --wecom-surge` | **完整 Surge 配置，包含可直接使用的 SS 密码** |
+| `fscc server ss show --wecom-surge` | **Surge 节点行，包含可直接使用的 SS 密码** |
 
-**只向可信私密群发送 SS 配置。** 全体群成员都能使用这条代理。密码外泄时立即执行 `fscc server ss rotate --yes` 并更新客户端。`server ss show` 和 `server ss deploy` 下的 `--wecom` 是 `--wecom-surge` 的别名，也会发送密码，且不在终端打印配置。请留意 SSH 的 `server show --wecom` 只发主机公钥值。
+`server ss show` 和 `server ss deploy` 的 `--wecom` 是 `--wecom-surge` 的别名。联合部署时可选 `fscc server deploy --wecom`、`--wecom-uri` 或 `--wecom-surge`。使用这些文本选项时联合部署的标准输出仍只有 SSH 地址。
 
-联合部署时可选 `fscc server deploy --wecom`、`--wecom-uri` 或 `--wecom-surge`。标准输出仍只有 SSH 地址。`--check` 不能发送通知。脚本不会保存机器人密钥，通过 HTTPS 直连 `qyapi.weixin.qq.com:443`，不跟随重定向。**退出码 3** 表示节点已就绪，但未确认消息送达。先检查群聊，需要时用对应的 `show` 命令重发。程序不会自动重发或回滚部署。
+### 发送失败
+
+`--check` 不能发送通知。脚本不会保存 Webhook 或 ZIP 密码，通过 HTTPS 直连 `qyapi.weixin.qq.com:443`，不跟随重定向。**退出码 3** 表示未能确认发送成功。若已提示文件上传成功，群消息仍可能发送失败。先检查群聊，需要时用 `fscc server show --wecom-zip` 重发。程序不会自动重发、改发明文或回滚部署。
 
 ## VPS 账号、权限和恢复
 
@@ -280,6 +308,9 @@ python3 -B tests/deploy_server.py
 python3 -B tests/ss_binary.py
 python3 -B tests/ss_service.py
 python3 -B tests/ss_cli.py
+python3 -B tests/zip_memory.py
+python3 -B tests/zip_cli.py
+python3 -B tests/wecom_zip.py
 python3 -B tests/wecom.py  # 模拟企业微信接口，不发送真实消息
 python3 -B tests/ssh_e2e.py  # 可选，需要 Homebrew libssh
 ./target/release/fscc --help
@@ -287,7 +318,7 @@ python3 -B tests/ssh_e2e.py  # 可选，需要 Homebrew libssh
 
 `bash tests/install.sh` 在临时目录里检查安装和更新，不读取真实代理配置。
 
-本地服务端单元测试使用临时目录和模拟服务。GitHub Actions 在断网的 AlmaLinux 8、9、10 临时容器中测试 SSH 和 SS，使用本地 sshd 和预先校验的 Shadowsocks 程序验证 TCP、UDP 转发和访问限制。容器不运行完整 systemd，无法验证宿主机 SELinux 强制策略。两个容器测试只可在隔离环境中运行。
+本地服务端单元测试使用临时目录和模拟服务。GitHub Actions 在断网的 AlmaLinux 8、9、10 临时容器中测试 SSH 和 SS，使用本地 sshd 和预先校验的 Shadowsocks 程序验证 TCP、UDP 转发和访问限制。还会从实际部署中生成、解密测试 ZIP，并用其中的 JSON 启动 sslocal。容器不运行完整 systemd，无法验证宿主机 SELinux 强制策略。两个容器测试只可在隔离环境中运行。
 
 在 Apple Silicon macOS 26 上验证。测试使用真实 Seatbelt 沙箱、本机模拟 SOCKS5 和 Python 3 替身，无需外网或 Claude 账号。运行时需要本机的 `/usr/bin/sandbox-exec` 和 PATH 中的 `claude`。若沙箱不可用，启动器不会降级为直接执行。
 
