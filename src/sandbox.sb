@@ -1,0 +1,17 @@
+;; macOS Seatbelt profile applied to Claude and its descendants, never to the bridge.
+(version 1)
+(allow default)
+(deny network*)
+(allow network-outbound (remote tcp "localhost:__PORT__"))
+
+;; Reduce exposure of host network state and prevent common out-of-process DNS lookups.
+(deny sysctl-read (sysctl-name-prefix "net.routetable."))
+(deny mach-lookup
+    (global-name-regex #"^com[.]apple[.](SystemConfiguration[.]|private[.]corewifi|wifi|airport|mDNSResponder)")
+    (global-name "com.apple.networkd"))
+(deny file-read*
+    (subpath "/Library/Preferences/SystemConfiguration")
+    (regex #"^/Library/Preferences/com[.]apple[.](wifi|airport)"))
+;; Keep saved SOCKS credentials outside this session.
+(deny file-read* file-write* (literal (param "CC_PROFILES")))
+(deny file-read* file-write* (literal (param "CC_KEY")))

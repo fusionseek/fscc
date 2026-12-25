@@ -1,0 +1,41 @@
+name: Linux server
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  alma:
+    name: AlmaLinux ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [8, 9, 10]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Prepare disposable OpenSSH server
+        run: |
+          docker build -t fscc-alma - <<'DOCKER'
+          FROM almalinux:${{ matrix.version }}
+          RUN dnf -y install python3 openssh-server openssh-clients shadow-utils policycoreutils && dnf clean all
+          DOCKER
+      - name: Test CLI, deployment and loopback forwarding without internet
+        run: |
+          docker run --rm --network none -v "$PWD:/src:ro" -w /src \
+            -e FSCC_DISPOSABLE_ALMA=1 fscc-alma bash -euc '
+              install -m 0755 deploy-server.py /usr/local/bin/fscc
+              fscc --version
+              fscc server deploy --help
+              mkdir -p /run/sshd
+              ssh-keygen -A
+              python3 -B tests/deploy_server.py
+              python3 -B tests/alma_container.py
+            '

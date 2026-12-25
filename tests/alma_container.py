@@ -1,0 +1,156 @@
+#!/usr/bin/python3 -I
+"""Destructive, one-shot AlmaLinux image test. Requires Docker --rm --network none,
+/src mounted read-only, FSCC_DISPOSABLE_ALMA=1 and fresh ssh-keygen -A host keys.
+Only systemctl is replaced. No real machine or long-lived container is a test target.
+"""
+import base64
+import contextlib
+import importlib.util
+import io
+import os
+from pathlib import Path
+import pwd
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+PORT = "22422"
+HOST = "api.anthropic.com"
+
+
+def check(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def guard():
+    # Never rely on assert for the safety checks (python -O).
+    check(sys.platform == "linux" and os.environ.get("FSCC_DISPOSABLE_ALMA") == "1"
+          and os.geteuid() == 0 and Path("/.dockerenv").is_file(), "disposable Docker only")
+    check(Path(__file__).resolve() == Path("/src/tests/alma_container.py")
+          and os.statvfs("/src").f_flag & os.ST_RDONLY, "mount the test tree read-only at /src")
+    release = Path("/etc/os-release").read_text().splitlines()
+    fields = {k: v.strip('"') for k, v in (s.split("=", 1) for s in release if "=" in s)}
+    check(fields["ID"] == "almalinux" and fields["VERSION_ID"].split(".")[0] in ("8", "9", "10"),
+          "expected AlmaLinux 8, 9 or 10")
+    check(os.listdir("/sys/class/net") == ["lo"] and not Path("/run/systemd/system").exists(),
+          "requires --network none and no systemd")
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        source, mount = line.split()[3:5]
+        if mount == "/etc/hosts":
+            check("/containers/" in source and source.endswith("/hosts"), "unexpected hosts mount")
+        elif mount not in ("/etc/hostname", "/etc/resolv.conf"):
+            check(mount.split("/")[1] not in ("etc", "root", "home", "run", "var"),
+                  "unexpected host data mount: " + mount)
+    for account in pwd.getpwall():
+        check(account.pw_name != "fsccproxy" and not 1000 <= account.pw_uid < 65534,
+              "not a clean image")
+    for path in ("/root/.ssh", "/etc/ssh/fsccproxy.keys", "/run/sshd.pid"):
+        check(not os.path.lexists(path), "unexpected existing state: " + path)
+    check(not any(Path("/home").iterdir()), "nonempty /home")
+    check("fsccproxy" not in Path("/etc/ssh/sshd_config").read_text(), "already deployed")
+    check(HOST not in Path("/etc/hosts").read_text(), "unexpected target mapping")
+    return fields["VERSION_ID"]
+
+
+def run_test(tmp):
+    spec = importlib.util.spec_from_file_location("server", "/src/deploy-server.py")
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+    real_run = server.run
+    Path("/run/sshd").mkdir(mode=0o755, exist_ok=True)
+    with open("/etc/hosts", "a") as hosts:
+        hosts.write("\n127.0.0.1 " + HOST + "\n")
+    check(socket.gethostbyname(HOST) == "127.0.0.1", "test service must be loopback")
+    key = str(tmp / "client")
+    real_run("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key)
+    algo, public = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()[:2]
+    pin = base64.urlsafe_b64encode(base64.b64decode(public)).decode().rstrip("=")
+    expected = "fscc+ssh://fsccproxy@203.0.113.1:" + PORT + "?hostkey=" + pin + "\n"
+    known = tmp / "known_hosts"
+    known.write_text("[127.0.0.1]:{} {} {}\n".format(PORT, algo, public))
+    daemon = None
+
+    def stop():
+        if daemon and daemon.poll() is None:
+            daemon.terminate()
+            daemon.wait(timeout=5)
+
+    def restart():
+        nonlocal daemon
+        stop()
+        daemon = subprocess.Popen([server.SSHD, "-D", "-e", "-p", PORT, "-o", "ListenAddress=127.0.0.1",
+                                   "-o", "PidFile=" + str(tmp / "sshd.pid")])
+        for _ in range(80):
+            check(daemon.poll() is None, "test sshd exited")
+            try:
+                with socket.create_connection(("127.0.0.1", int(PORT)), timeout=1):
+                    return
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        raise RuntimeError("sshd startup timeout")
+
+    def dispatch(*args):
+        if args[0] != "systemctl":
+            return real_run(*args)
+        if args[1:] == ("reload", "sshd.service"):
+            restart()
+        else:
+            check(args[1:] == ("is-active", "--quiet", "sshd.service")
+                  and daemon.poll() is None, "unexpected systemctl request or dead sshd")
+        return ""
+
+    server.run = dispatch
+    os.environ.pop("SSH_CONNECTION", None)
+    sys.argv = ["fscc", "server", "deploy", "--host", "203.0.113.1", "--port", PORT,
+                "--key-file", key + ".pub"]
+    try:
+        restart()
+        for _ in range(2):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                server.main()
+            check(output.getvalue() == expected, "incorrect CLI output or pinned key")
+        check(server.existing_account() and server.KEYS.stat().st_mode & 0o777 == 0o644,
+              "incorrect account or key permissions")
+        ssh = ["/usr/bin/ssh", "-F", "/dev/null", "-p", PORT, "-i", key, "-o", "BatchMode=yes",
+               "-o", "IdentitiesOnly=yes", "-o", "HostKeyAlgorithms=ssh-ed25519",
+               "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
+               "-o", "UserKnownHostsFile=" + str(known), "-l", "fsccproxy"]
+
+        def connect(args):
+            return subprocess.run(ssh + args, input=b"ping\n", stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=10)
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 443))
+            listener.listen(1)
+            listener.settimeout(10)
+
+            def echo():
+                with listener.accept()[0] as conn:
+                    conn.settimeout(5)
+                    if conn.recv(5, socket.MSG_WAITALL) == b"ping\n":
+                        conn.sendall(b"pong\n")
+
+            threading.Thread(target=echo, daemon=True).start()
+            allowed = connect(["-W", HOST + ":443", "127.0.0.1"])
+            check(allowed.returncode == 0 and allowed.stdout == b"pong\n", allowed.stderr)
+            for target in ("127.0.0.1:443", HOST + ":" + PORT):
+                result = connect(["-W", target, "127.0.0.1"])
+                check(result.returncode != 0 and b"administratively prohibited" in result.stderr,
+                      "missing explicit forwarding refusal for {}: {!r}".format(target, result.stderr))
+        shell = connect(["127.0.0.1", "echo shell-enabled"])
+        check(shell.returncode != 0 and b"shell-enabled" not in shell.stdout, "shell allowed")
+    finally:
+        stop()
+
+
+if __name__ == "__main__":
+    version = guard()
+    with tempfile.TemporaryDirectory(dir="/tmp") as work:
+        run_test(Path(work))
+    print("AlmaLinux {}: deployment, import URI, SSH forwarding and refusals passed".format(version))

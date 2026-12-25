@@ -1,0 +1,28 @@
+[package]
+name = "fscc"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "SSH and SOCKS5 launcher for Claude Code on macOS"
+
+[[bin]]
+name = "fscc"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = {version = "4.6", features = ["derive"]}
+console = "0.16"
+getrandom = {version = "0.4", features = ["std"]}
+httparse = "1"
+libc = "0.2"
+percent-encoding = "2"
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+tempfile = "3"
+tokio = {version = "1", features = ["io-util", "macros", "net", "process", "rt", "signal", "time"]}
+
+[profile.release]
+strip = true
