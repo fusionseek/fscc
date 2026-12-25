@@ -4,7 +4,7 @@
 
 **从 0.4.0 起，`fscc server deploy` 默认在 VPS 部署两项独立服务。** SSH 节点供 Claude Code 使用。Shadowsocks（SS）供 Surge 和小火箭（Shadowrocket）使用，首次默认监听 **TCP 和 UDP 8388**。只需要 SSH 时请加 `--ssh-only`。程序不会自动修改 Surge 配置。
 
-[下载 Linux 单文件](https://github.com/fusionseek/fscc/releases/download/v0.6.0/fscc) · [核对 SHA-256](https://github.com/fusionseek/fscc/releases/download/v0.6.0/SHA256SUMS) · [查看服务端源码](deploy-server.py)
+[下载 Linux 单文件](https://github.com/fusionseek/fscc/releases/download/v0.6.1/fscc) · [核对 SHA-256](https://github.com/fusionseek/fscc/releases/download/v0.6.1/SHA256SUMS) · [查看服务端源码](deploy-server.py)
 
 | 目标 | 从这里开始 |
 | --- | --- |
@@ -13,7 +13,16 @@
 | 已有 SSH 节点，给 Surge 或小火箭补装 SS | [单独部署和管理 Shadowsocks](#单独部署和管理-shadowsocks) |
 | 已有 SOCKS5 代理 | [直接添加节点](#使用普通-socks5-节点) |
 
-**0.6.0 的加密 ZIP 新增小火箭链接和二维码。** 若 SSH 和 SS 均已部署，只需[升级 VPS 上的 Linux 单文件](#在-linux-vps-上直接部署)并重新导出，无需重新部署或更换密码。
+**从 0.4.0 至 0.6.0 升级的 VPS 请修复一次 Shadowsocks 出站规则。** 如果节点显示在线，但多个 HTTPS 网站出现 `ERR_SSL_PROTOCOL_ERROR` 或连接刚建立就断开，请[升级 VPS 上的 Linux 单文件](#在-linux-vps-上直接部署)后以 root 身份运行以下命令。
+
+```bash
+fscc server ss repair
+fscc server ss status
+```
+
+旧版的 `::ffff:0:0/96` 规则与 [shadowsocks-rust 的 IPv4 映射匹配](https://github.com/shadowsocks/shadowsocks-rust/blob/v1.25.0/crates/shadowsocks-service/src/acl/mod.rs#L110-L130) 叠加，导致所有 IPv4 目标和部分域名都被拒绝。`repair` 仅修复与旧版完全一致的规则，保留内网、回环、云元数据地址等限制。返回 `repaired` 表示已修复，原来运行的 SS 会短暂重启。返回 `unchanged` 表示规则已是新版，不重启。若自定义过规则，程序会停止并保留原文件。SSH、端口、密码和防火墙不变，小火箭和 Surge 断开重连即可，无需重新导入。
+
+**导出小火箭链接和二维码**。若 SSH 和 SS 均已部署，运行以下命令。
 
 ```bash
 fscc server show --wecom-zip
@@ -31,7 +40,7 @@ cd fscc
 ./install.sh
 ```
 
-新开一个 zsh 终端，输入 `fscc --version` 应看到 `fscc 0.6.0`。使用 Claude 前请安装 Claude Code，确保 `claude` 在 PATH 中并完成登录。
+新开一个 zsh 终端，输入 `fscc --version` 应看到 `fscc 0.6.1`。使用 Claude 前请安装 Claude Code，确保 `claude` 在 PATH 中并完成登录。
 
 安装器按 Cargo.lock 编译，将可执行文件复制到 `~/.local/bin/fscc`，再更新 `~/.zshrc` 中的 fscc 入口。设置了 `ZDOTDIR` 时使用该目录的 `.zshrc`。重复安装不会新增重复入口。安装完成后可移动源码目录。
 
@@ -94,7 +103,7 @@ Mac 上 `server deploy` 和所有 `server ss` 命令共用以下 SSH 管理参�
   set -eu
   tmp=$(mktemp -d)
   cd "$tmp"
-  base=https://github.com/fusionseek/fscc/releases/download/v0.6.0
+  base=https://github.com/fusionseek/fscc/releases/download/v0.6.1
   curl -fsSL --proto '=https' --proto-redir '=https' "$base/fscc" -o fscc
   curl -fsSL --proto '=https' --proto-redir '=https' "$base/SHA256SUMS" -o SHA256SUMS
   sha256sum -c SHA256SUMS
@@ -155,9 +164,10 @@ FSCC-SS = ss, 203.0.113.10, 8388, encrypt-method=2022-blake3-aes-256-gcm, passwo
 
 | 命令 | 结果 |
 | --- | --- |
-| `fscc server ss deploy --ss-port 8388` | 安装或验证服务。重复部署同一地址时沿用端口和密码 |
+| `fscc server ss deploy --ss-port 8388` | 安装或验证服务。重复部署同一地址时沿用端口和密码，自动迁移已知旧版出站规则 |
 | `fscc server ss show --surge` | 查看当前 Surge 配置，不改密码 |
 | `fscc server ss show --uri` | 查看 `ss://` 地址 |
+| `fscc server ss repair` | 修复旧版 IPv4 出站规则。重复执行不会重启服务，不显示密码 |
 | `fscc server ss status` | 输出 `active`、`inactive` 或 `not installed`。检查 systemd 与服务账号的 TCP、UDP 监听，不输出密码 |
 | `fscc server ss rotate --yes` | 更换密码并重启服务。成功后输出 `rotated`，重新执行 `show` 更新所有客户端 |
 | `fscc server ss uninstall --yes` | 停止并移除托管的 SS 服务和配置，成功后输出 `uninstalled` |

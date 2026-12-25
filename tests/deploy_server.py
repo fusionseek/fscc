@@ -28,7 +28,7 @@ class CommandTest(unittest.TestCase):
         return output.getvalue()
 
     def test_help_and_version_do_not_require_root(self):
-        self.assertEqual(self.cli_exit(["/tmp/fscc", "--version"], 0), "fscc 0.6.0\n")
+        self.assertEqual(self.cli_exit(["/tmp/fscc", "--version"], 0), "fscc 0.6.1\n")
         for command, expected in [([], "server"), (["server"], "deploy"),
                                   (["server", "deploy"], "--replace-key")]:
             help_text = self.cli_exit(["fscc"] + command + ["-h"], 0)

@@ -31,7 +31,7 @@ import warnings
 import zipfile
 import zlib
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 LANGUAGE = "en"
 USER = "fsccproxy"
 OWNER = "fscc-managed-v1"
@@ -769,7 +769,7 @@ SS_UNIT = Path("/etc/systemd/system") / SS_NAME
 SS_METHOD = "2022-blake3-aes-256-gcm"
 SS_DEFAULT_PORT = 8388
 SS_MANIFEST = "managed.json"
-SS_METHODS = ("deploy", "show", "status", "rotate", "uninstall")
+SS_METHODS = ("deploy", "show", "status", "repair", "rotate", "uninstall")
 SS_FAILURES = (OSError, ValueError, RuntimeError, EOFError, subprocess.TimeoutExpired)
 
 
@@ -808,7 +808,9 @@ WantedBy=multi-user.target
 
 
 def ss_acl(host):
-    # Block access to private networks, loopback and cloud metadata addresses.
+    # shadowsocks-rust also checks each IPv4 address as IPv4-mapped IPv6.
+    # The individual IPv4 rules protect both representations. A blanket
+    # mapped-prefix rule would block every IPv4 destination, including DNS results.
     return ("""[outbound_block_list]
 0.0.0.0/8
 10.0.0.0/8
@@ -822,13 +824,17 @@ def ss_acl(host):
 240.0.0.0/4
 ::/128
 ::1/128
-::ffff:0:0/96
 fc00::/7
 fe80::/10
 ff00::/8
 ||localhost
 ||metadata.google.internal
 """ + host + "\n").encode("ascii")
+
+
+def ss_legacy_acl(host):
+    # Only the exact fscc 0.4.0 through 0.6.0 policy qualifies for migration.
+    return ss_acl(host).replace(b"::1/128\n", b"::1/128\n::ffff:0:0/96\n")
 
 
 def ss_config(host, port, password):
@@ -911,7 +917,7 @@ def ss_load():
     except (KeyError, ValueError, TypeError, AttributeError):
         raise ValueError("Invalid fscc-ss configuration.") from None
     require(valid and SS_UNIT.read_bytes() == ss_service()
-            and (SS_DIR / "outbound.acl").read_bytes() == ss_acl(host)
+            and (SS_DIR / "outbound.acl").read_bytes() in (ss_acl(host), ss_legacy_acl(host))
             and hashlib.sha256(SS_EXEC.read_bytes()).hexdigest() == digest,
             "Unmanaged or modified fscc-ss installation. Check files before continuing.")
     return state, config, account
@@ -964,6 +970,39 @@ def ss_start(config, account):
             return
         time.sleep(0.1)
     raise RuntimeError("fscc-ss did not bind both TCP and UDP. Check systemctl status fscc-ss.")
+
+
+def ss_repair(previous, selinux, active, deploying=False):
+    # Called with the fscc deployment lock and a verified ss_load() result.
+    # No credential, binary, systemd, firewall or SSH settings are rewritten.
+    state, config, account = previous
+    path = SS_DIR / "outbound.acl"
+    before = path.read_bytes()
+    after = ss_acl(state["host"])
+    if before == after:
+        return "unchanged"
+    require(before == ss_legacy_acl(state["host"]), "Unexpected Shadowsocks ACL. No changes made.")
+    note(msg("Repairing the managed Shadowsocks IPv4 outbound ACL.",
+             "正在修复 Shadowsocks 的 IPv4 出站规则。"))
+    try:
+        ss_write(path, after, 0o640, selinux, account.pw_gid)
+        if active or deploying:
+            ss_start(config, account)
+        else:
+            note(msg("The service was inactive and remains stopped.", "原服务未运行，仍保持停止。"))
+    except BaseException:
+        note(msg("Repair failed. Restoring the previous ACL.", "修复失败，正在恢复原出站规则。"))
+        ss_write(path, before, 0o640, selinux, account.pw_gid)
+        if active:
+            ss_start(config, account)
+        raise
+    return "repaired"
+
+
+def ss_warn_legacy(host):
+    if (SS_DIR / "outbound.acl").read_bytes() == ss_legacy_acl(host):
+        note(msg("Legacy ACL blocks IPv4. Run fscc server ss repair on the VPS.",
+                 "旧版规则会阻止 IPv4 连接，请在 VPS 上执行 fscc server ss repair。"))
 
 
 def ss_firewall(zone, scope, protocol, port, add):
@@ -1047,6 +1086,8 @@ def ss_install(args, selinux, previous):
     if previous and binary is not None:
         require(hashlib.sha256(binary).hexdigest() == state["digest"], "Unexpected ssserver binary.")
     if args.check:
+        if previous:
+            ss_warn_legacy(host)
         note(f"Shadowsocks preflight passed for TCP/UDP {port}. Service and firewall unchanged.")
         return None
     changes = []
@@ -1072,8 +1113,9 @@ def ss_install(args, selinux, previous):
             run("systemctl", "daemon-reload")
         if not enabled:
             run("systemctl", "enable", SS_NAME)
-        if not active:
-            started = True
+        started = not active
+        migrated = previous and ss_repair(previous, selinux, active, deploying=True) == "repaired"
+        if not active and not migrated:
             ss_start(config, account)
         if not args.no_firewall:
             ss_open_ports(port, changes)
@@ -1142,11 +1184,18 @@ def ss_manage(args, selinux):
         if not previous:
             return "not installed"
         state, config, account = previous
+        ss_warn_legacy(state["host"])
         note(f"Shadowsocks {SS_METHOD} TCP/UDP {state['port']}")
         return "active" if ss_systemd("is-active") and ss_listening(config, account.pw_uid) else "inactive"
     require(previous, "No managed Shadowsocks service. Run fscc server ss deploy first.")
     state, config, account = previous
+    if action == "repair":
+        active = ss_systemd("is-active")
+        require(active or not ss_listening(config, account.pw_uid),
+                "Shadowsocks listeners found without an active systemd unit. Check fscc-ss.service.")
+        return ss_repair(previous, selinux, active)
     if action == "show":
+        ss_warn_legacy(state["host"])
         return ss_output(args.host or state["host"], config, args.uri)
     require(args.yes, "Confirm with --yes.")
     if action == "rotate":
@@ -1370,7 +1419,9 @@ def ss_options(actions):
     ss = actions.add_parser("ss", description=desc, help=desc, allow_abbrev=False)
     sub = ss.add_subparsers(dest="ss_action")
     labels = {"deploy": "Install or verify Shadowsocks", "show": "Print Surge configuration or an ss:// URI",
-              "status": "Check both TCP and UDP listeners", "rotate": "Revoke the old password",
+              "status": "Check both TCP and UDP listeners",
+              "repair": "Fix the legacy outbound IPv4 ACL and restart active SS only if needed",
+              "rotate": "Revoke the old password",
               "uninstall": "Stop and remove the managed Shadowsocks service"}
     for action in SS_METHODS:
         parser = sub.add_parser(action, help=labels[action], description=labels[action], allow_abbrev=False)

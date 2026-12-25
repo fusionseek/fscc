@@ -98,6 +98,8 @@ pub enum Ss {
     },
     /// 检查 SS 服务状态，不输出密钥
     Status(Admin),
+    /// 仅修复 fscc 旧版 SS 出站 ACL，必要时重启 SS，保留现有密码
+    Repair(Admin),
     /// 更换 SS 密钥，原密钥将失效
     Rotate(Confirmed),
     /// 卸载 SS 服务，保留 SSH 节点
@@ -384,6 +386,7 @@ impl Ss {
             Self::Deploy { admin, .. }
             | Self::Show { admin, .. }
             | Self::Status(admin)
+            | Self::Repair(admin)
             | Self::Rotate(Confirmed { admin, .. })
             | Self::Uninstall(Confirmed { admin, .. }) => admin,
         }
@@ -410,6 +413,7 @@ impl Ss {
                 format!("ss show --lang zh --host {host}{format}")
             }
             Self::Status(_) => "ss status --lang zh".into(),
+            Self::Repair(_) => "ss repair --lang zh".into(),
             Self::Rotate(_) => "ss rotate --lang zh --yes".into(),
             Self::Uninstall(_) => "ss uninstall --lang zh --yes".into(),
         }
@@ -423,6 +427,7 @@ impl Ss {
         let line = text.strip_suffix('\n').unwrap_or(text);
         let valid = match self {
             Self::Status(_) => matches!(line, "active" | "inactive" | "not installed"),
+            Self::Repair(_) => matches!(line, "repaired" | "unchanged"),
             Self::Rotate(_) => line == "rotated",
             Self::Uninstall(_) => line == "uninstalled",
             Self::Show { uri: true, .. } => valid_ss_uri(line, host),
@@ -647,6 +652,9 @@ mod tests {
             &["ss", "uninstall", "--y"],
             &["ss", "rotate", "--yes=false"],
             &["ss", "status", "--ss-port", "8388"],
+            &["ss", "repair", "--yes"],
+            &["ss", "repair", "--ss-port", "8388"],
+            &["ss", "repair", "--uri"],
         ] {
             assert!(parse(args).is_err(), "unexpected acceptance of {args:?}");
         }
@@ -704,6 +712,42 @@ mod tests {
     }
 
     #[test]
+    fn repair_uses_only_admin_connection_and_validates_one_status_line() -> Result<()> {
+        let command = ss(&[
+            "ss",
+            "repair",
+            "--host",
+            "203.0.113.8",
+            "--port",
+            "2222",
+            "--user",
+            "admin",
+            "-i",
+            "/tmp/admin key",
+        ])?;
+        let admin = command.admin();
+        let (user, addr) = admin.target()?;
+        assert_eq!(user, "admin");
+        assert_eq!(addr, "203.0.113.8:2222".parse()?);
+        assert_eq!(
+            admin.identity.as_deref(),
+            Some(std::path::Path::new("/tmp/admin key"))
+        );
+        assert_eq!(command.args(addr.ip()), "ss repair --lang zh");
+        for status in ["repaired", "unchanged"] {
+            assert_eq!(
+                command.output(&format!("{status}\n"), addr.ip())?,
+                Some(status)
+            );
+        }
+        for invalid in ["", "active", "rotated", "repaired\nsecret", "unchanged\n\n"] {
+            let error = command.output(invalid, addr.ip()).unwrap_err();
+            assert!(!error.to_string().contains("secret"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn validate_ss_output_without_leaking_unexpected_keys() -> Result<()> {
         let key = STANDARD.encode([0xfb; 32]);
         let encoded = utf8_percent_encode(&key, NON_ALPHANUMERIC);
@@ -734,6 +778,7 @@ mod tests {
                 (&["ss", "uninstall", "--yes"], "uninstalled"),
                 (&["ss", "status"], "active"),
                 (&["ss", "status"], "not installed"),
+                (&["ss", "repair"], "repaired"),
                 (&["ss", "deploy", "--check"], ""),
             ] {
                 let action = ss(cmd)?;

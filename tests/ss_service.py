@@ -153,6 +153,74 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(server.ss_load()[1], json.loads(original.decode("ascii")))
         self.assertFalse(any(cmd[0] == "firewall-cmd" for cmd in self.commands))
 
+    def legacy(self):
+        self.manage()
+        self.acl = server.SS_DIR / "outbound.acl"
+        self.current = self.acl.read_bytes()
+        self.assertNotIn(b"::ffff:0:0/96", self.current)
+        self.assertIn(b"127.0.0.0/8\n", self.current)
+        self.assertIn(b"169.254.0.0/16\n", self.current)
+        self.assertIn(b"::1/128\n", self.current)
+        self.old = self.current.replace(b"::1/128\n", b"::1/128\n::ffff:0:0/96\n")
+        self.acl.write_bytes(self.old)
+        self.commands.clear()
+        self.restarts.clear()
+
+    def test_repair_is_scoped_and_repeatable(self):
+        self.legacy()
+        original = {p: (p.stat().st_ino, p.read_bytes()) for p in server.ss_files() if p != self.acl}
+        self.assertEqual(self.manage("repair"), "repaired")
+        self.assertEqual(self.acl.read_bytes(), self.current)
+        self.assertEqual(self.acl.stat().st_mode & 0o777, 0o640)
+        repaired_inode = self.acl.stat().st_ino
+        self.assertEqual(self.manage("repair"), "unchanged")
+        self.assertEqual(self.acl.stat().st_ino, repaired_inode)
+        self.assertEqual(original, {p: (p.stat().st_ino, p.read_bytes()) for p in original})
+        self.assertEqual(self.restarts, [self.config.read_bytes()])
+        self.assertTrue(all(cmd[0] == "systemctl" and cmd[1] in ("is-active", "restart")
+                            and cmd[-1] == server.SS_NAME for cmd in self.commands))
+        server.ss_binary.assert_called_once_with(None)
+
+    def test_repair_rejects_modified_policy(self):
+        self.legacy()
+        custom = self.old + b"example.org\n"
+        self.acl.write_bytes(custom)
+        for action in ("repair", "deploy"):
+            with self.assertRaisesRegex(ValueError, "modified"):
+                self.manage(action)
+        self.assertEqual(self.acl.read_bytes(), custom)
+        self.assertFalse(self.commands)
+
+    def test_failed_repair_restores_legacy_acl_and_restarts(self):
+        self.legacy()
+        self.fail_once = "restart"
+        with self.assertRaisesRegex(RuntimeError, "simulated failure"):
+            self.manage("repair")
+        self.assertEqual(self.acl.read_bytes(), self.old)
+        self.assertEqual(self.restarts, [self.config.read_bytes()] * 2)
+        self.assertEqual(self.manage("repair"), "repaired")
+
+    def test_read_only_actions_do_not_repair_but_deploy_does(self):
+        self.legacy()
+        self.assertEqual(self.manage("status"), "active")
+        self.manage("show")
+        self.args.check = True
+        self.manage("deploy")
+        self.assertEqual(self.acl.read_bytes(), self.old)
+        self.assertFalse(self.restarts)
+        self.args.check = False
+        self.manage("deploy")
+        self.assertEqual(self.acl.read_bytes(), self.current)
+        self.assertEqual(self.restarts, [self.config.read_bytes()])
+
+    def test_repair_preserves_inactive_service(self):
+        self.legacy()
+        with patch.object(server, "ss_systemd", return_value=False):
+            server.ss_listening.return_value = False
+            self.assertEqual(self.manage("repair"), "repaired")
+        self.assertEqual(self.acl.read_bytes(), self.current)
+        self.assertFalse(self.restarts)
+
     def test_ipv6_and_sip002_reserved_characters(self):
         host, password = "2001:db8::1", "+/8="
         config = server.ss_config(host, 8388, password)

@@ -127,22 +127,28 @@ def datagram_test(socks, blocked):
         check(client.recv(256) == header + b"udp-pong", "missing UDP reply")
 
 
-def roundtrip(tmp, config, local, blocked):
-    # Check the installed ACL first. The positive case uses a private replica
-    # without the loopback restriction, leaving the deployed files untouched.
-    port, socks = (PORT, 18389) if blocked else (18390, 18391)
+def roundtrip(tmp, config, local, blocked, replica=False):
+    port = (18390 if blocked else 18392) if replica else PORT
+    socks = port + 1
     with contextlib.ExitStack() as stack:
-        if not blocked:
-            replica = dict(config, server=LO, server_port=port)
-            del replica["acl"]
+        upstream = None
+        if replica:
+            # The isolated network has no public IP. Simulate one by removing
+            # only the explicit IPv4 loopback rule from a copy of the real ACL.
+            lines = Path(config["acl"]).read_bytes().splitlines(keepends=True)
+            lines.remove(b"127.0.0.0/8\n")
+            acl = tmp / "replica.acl"
+            acl.write_bytes(b"".join(lines))
             path = tmp / "replica.json"
-            path.write_text(json.dumps(replica))
-            stack.callback(stop, start(BINARY, path, port))
+            path.write_text(json.dumps(dict(config, server=LO, server_port=port, acl=str(acl))))
+            upstream = start(BINARY, path, port)
+            stack.callback(stop, upstream)
         path = tmp / "client.json"
         path.write_text(json.dumps(dict(server=LO, server_port=port, local_address=LO,
                                         local_port=socks, method=config["method"],
                                         password=config["password"], mode="tcp_and_udp")))
-        stack.callback(stop, start(local, path, socks))
+        downstream = start(local, path, socks)
+        stack.callback(stop, downstream)
         datagram_test(socks, blocked)
         listener = stack.enter_context(socket.socket())
         listener.bind((LO, 0))
@@ -158,6 +164,8 @@ def roundtrip(tmp, config, local, blocked):
             conn, _ = listener.accept()
         except socket.timeout:
             if blocked:
+                check(downstream.poll() is None and (upstream is None or upstream.poll() is None),
+                      "a test process exited instead of enforcing the ACL")
                 return
             raise
         with conn:
@@ -247,9 +255,29 @@ def run_test(tmp):
         local.chmod(0o700)
         roundtrip(tmp, config, local, blocked=True)
         check(original.poll() is None, "installed server exited during ACL test")
-        roundtrip(tmp, config, local, blocked=False)
+
+        # Recreate the legacy managed ACL in this disposable container. Its
+        # IPv4-mapped IPv6 rule also rejects ordinary IPv4 destinations.
+        acl = CONFIG.with_name("outbound.acl")
+        check(str(acl) == config["acl"] and not acl.is_symlink(), "unexpected ACL path")
+        current = acl.read_bytes()
+        check(b"::ffff:0:0/96" not in current and current.count(b"::1/128\n") == 1,
+              "unexpected installed IPv6 rules")
+        acl.write_bytes(current.replace(b"::1/128\n", b"::1/128\n::ffff:0:0/96\n"))
+        service.dispatch("restart", UNIT.name)
+        legacy = service.daemon
+        roundtrip(tmp, config, local, blocked=True, replica=True)
+        check(legacy.poll() is None and cli("repair") == "repaired", "legacy repair failed")
+        repaired = service.daemon
+        check(repaired is not legacy and legacy.poll() is not None and repaired.poll() is None,
+              "repair did not replace the running daemon")
+        check(acl.read_bytes() == current and json.loads(CONFIG.read_text()) == config
+              and cli("show", "--uri") == first, "repair changed credentials or policy")
+        check(cli("repair") == "unchanged" and service.daemon is repaired and cli("status") == "active",
+              "repeated repair restarted or stopped the service")
+        roundtrip(tmp, config, local, blocked=False, replica=True)
         cli("rotate", "--yes")
-        check(service.daemon is not original and service.daemon.poll() is None and original.poll() is not None,
+        check(service.daemon is not repaired and service.daemon.poll() is None and repaired.poll() is not None,
               "rotation did not restart the service")
         check(json.loads(CONFIG.read_text())["password"] != config["password"]
               and cli("show", "--uri") != first, "rotation did not change credentials")
@@ -271,4 +299,4 @@ if __name__ == "__main__":
         frames = traceback.extract_tb(error.__traceback__)
         lines = " -> ".join("{}:{}".format(f.name, f.lineno) for f in frames)
         sys.exit("SS container test failed: {} at {}".format(type(error).__name__, lines))
-    print("AlmaLinux {}: SS lifecycle, ACL and TCP/UDP forwarding passed".format(version))
+    print("AlmaLinux {}: SS lifecycle, ACL repair and TCP/UDP forwarding passed".format(version))
