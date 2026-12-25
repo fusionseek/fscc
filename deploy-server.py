@@ -4,16 +4,22 @@ import argparse
 import base64
 import contextlib
 import fcntl
+import getpass
+import http.client
 import ipaddress
+import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
+import warnings
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 LANGUAGE = "en"
 USER = "fsccproxy"
 OWNER = "fscc-managed-v1"
@@ -28,6 +34,8 @@ WIRE_PREFIX = b"\0\0\0\x0bssh-ed25519\0\0\0\x20"
 OS_RELEASE = Path("/etc/os-release")
 FIPS_FLAG = Path("/proc/sys/crypto/fips_enabled")
 SELINUX_FLAG = Path("/sys/fs/selinux/enforce")
+WECOM_HOST = "qyapi.weixin.qq.com"
+WECOM_PATH = "/cgi-bin/webhook/send?key="
 
 
 def msg(english, chinese):
@@ -115,6 +123,75 @@ def authority(host, port):
 def import_uri(address, key):
     pin = base64.urlsafe_b64encode(key).decode("ascii").rstrip("=")
     return f"fscc+ssh://{USER}@{address}?hostkey={pin}"
+
+
+class WeComError(RuntimeError):
+    """Only errors constructed here may be displayed to the user."""
+
+
+def read_wecom_key():
+    # A VPS console can lack a controlling terminal. Never let getpass fall
+    # back to echoing the webhook, or share a pipe with --key-file -.
+    if not sys.stdin.isatty():
+        raise WeComError(msg("A terminal is required for hidden input.", "请在交互终端中输入。"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        value = getpass.getpass(msg("WeCom robot URL or key (hidden) > ",
+                                    "企业微信群机器人 Webhook 地址或 key（隐藏输入）> ")).strip()
+    prefix = "https://" + WECOM_HOST + WECOM_PATH
+    if value.startswith(prefix):
+        value = value[len(prefix):]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", value):
+        raise WeComError(msg("Invalid WeCom robot URL or key.", "企业微信机器人地址或 key 格式无效。"))
+    return value
+
+
+def send_wecom(key, content):
+    # A fixed HTTPS endpoint avoids forwarding the key via redirects or
+    # proxy environment variables. Never log the path, response or exception.
+    body = json.dumps({"msgtype": "text", "text": {"content": content}}).encode("utf-8")
+    conn = http.client.HTTPSConnection(WECOM_HOST, timeout=10, context=ssl.create_default_context())
+    with contextlib.closing(conn):
+        conn.request("POST", WECOM_PATH + key, body=body,
+                     headers={"Content-Type": "application/json; charset=utf-8"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise WeComError(msg(f"WeCom HTTP status {response.status}.",
+                                 f"企业微信 HTTP 状态码 {response.status}。"))
+        raw = response.read(16385)
+    if len(raw) > 16384:
+        raise WeComError(msg("Oversized WeCom response.", "企业微信响应过长。"))
+    data = json.loads(raw.decode("utf-8"))
+    code = data.get("errcode") if isinstance(data, dict) else None
+    if type(code) is not int or abs(code) > 99999999:
+        raise WeComError(msg("Invalid WeCom response.", "企业微信响应格式异常。"))
+    if code != 0:
+        raise WeComError(msg(f"WeCom error code {code}.", f"企业微信错误码 {code}。"))
+
+
+def notify_wecom(uri, full_uri):
+    if full_uri:
+        note(msg("The WeCom group will see the full URI, including the VPS IP, port and public host key.",
+                 "企业微信群将收到完整节点地址，包括 VPS 的 IP、端口和主机公钥。"))
+    else:
+        note(msg("The WeCom group will receive only the public hostkey value.",
+                 "企业微信群将只收到 hostkey 公钥值。"))
+    try:
+        key = read_wecom_key()
+        send_wecom(key, uri if full_uri else uri.split("?hostkey=", 1)[1])
+    except WeComError as error:
+        note(str(error))
+    except (getpass.GetPassWarning, EOFError, KeyboardInterrupt):
+        note(msg("Hidden input unavailable or cancelled.", "无法隐藏输入或已取消。"))
+    except (OSError, http.client.HTTPException, ValueError, RuntimeError):
+        note(msg("WeCom delivery could not be confirmed.", "无法确认企业微信是否收到消息。"))
+    else:
+        note(msg("WeCom accepted the message.", "企业微信已接收消息。"))
+        return
+    flag = "--wecom-uri" if full_uri else "--wecom"
+    note(msg(f"Node ready. Check the group before retrying with fscc server show {flag}.",
+             f"节点已就绪。请先检查群消息，需要时用 fscc server show {flag} 重发。"))
+    sys.exit(3)
 
 
 def authorized_key(key):
@@ -411,6 +488,13 @@ def deploy(args, unit="ssh.service", selinux=False):
 
 
 def address_options(parser):
+    notify = parser.add_mutually_exclusive_group()
+    notify.add_argument("--wecom", action="store_true",
+                        help=msg("Send only the public hostkey to WeCom (hidden webhook prompt)",
+                                 "只发送 hostkey 到企业微信，机器人地址在提示时输入"))
+    notify.add_argument("--wecom-uri", action="store_true",
+                        help=msg("Send the full import URI including IP and port to WeCom",
+                                 "将包含 IP 和端口的完整导入地址发送到企业微信"))
     parser.add_argument("--lang", choices=("en", "zh"), default="en",
                         help=msg("Prompt language (default en for ASCII consoles)", "提示语言，默认英文"))
     parser.add_argument("--host",
@@ -438,6 +522,12 @@ def parse_args():
     # Select the language before argparse builds help text, including --help.
     global LANGUAGE
     language = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    # Reject common mistakes before argparse can repeat credentials in stderr.
+    for i, arg in enumerate(sys.argv[1:], 1):
+        if (arg.startswith(("--wecom=", "--wecom-uri=")) or WECOM_PATH in arg or
+                (arg in ("--wecom", "--wecom-uri") and i + 1 < len(sys.argv)
+                 and not sys.argv[i + 1].startswith("-"))):
+            language.error("Enter the robot URL or key only at the hidden prompt.")
     language.add_argument("--lang", choices=("en", "zh"), default="en")
     LANGUAGE = language.parse_known_args()[0].lang
     prog = Path(sys.argv[0]).name
@@ -465,6 +555,8 @@ def parse_args():
     if not legacy and getattr(args, "action", None) not in ("deploy", "show"):
         parser.error(msg(f"Run {prog} server deploy or use -h for help.",
                          f"请使用 {prog} server deploy，或添加 -h 查看帮助"))
+    if getattr(args, "check", False) and (args.wecom or args.wecom_uri):
+        parser.error(msg("--check cannot send notifications.", "--check 预检不能发送消息。"))
     if args.port is not None and not 1 <= args.port <= 65535:
         parser.error(msg("--port must be between 1 and 65535.", "--port 应为 1 至 65535"))
     if getattr(args, "key_file", None) == "":
@@ -495,13 +587,16 @@ def deploy_as_root(args):
 
 
 def main():
-    result = deploy_as_root(parse_args())
+    args = parse_args()
+    result = deploy_as_root(args)
     if result:
         if sys.argv[0] != "-c":  # A remote Mac deployment imports the URI itself.
             note(msg("Keep SSH open. On your Mac run fscc add vps, then fscc doctor vps.",
                      "请保留管理连接，在 Mac 运行 fscc add vps 导入后，用 fscc doctor vps 验证。"))
             note(msg("=== COPY THE ENTIRE NODE URI BELOW ===", "=== 请复制下方完整节点地址 ==="))
         print(result, flush=True)
+        if args.wecom or args.wecom_uri:
+            notify_wecom(result, args.wecom_uri)
 
 
 if __name__ == "__main__":

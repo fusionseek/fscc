@@ -37,5 +37,6 @@ jobs:
               mkdir -p /run/sshd
               ssh-keygen -A
               python3 -B tests/deploy_server.py
+              python3 -B tests/wecom.py
               python3 -B tests/alma_container.py
             '

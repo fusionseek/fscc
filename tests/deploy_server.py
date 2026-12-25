@@ -28,7 +28,7 @@ class CommandTest(unittest.TestCase):
         return output.getvalue()
 
     def test_help_and_version_do_not_require_root(self):
-        self.assertEqual(self.cli_exit(["/tmp/fscc", "--version"], 0), "fscc 0.3.1\n")
+        self.assertEqual(self.cli_exit(["/tmp/fscc", "--version"], 0), "fscc 0.3.2\n")
         for command, expected in [([], "server"), (["server"], "deploy"),
                                   (["server", "deploy"], "--replace-key")]:
             help_text = self.cli_exit(["fscc"] + command + ["-h"], 0)
@@ -52,6 +52,57 @@ class CommandTest(unittest.TestCase):
         self.assertIn("--port", self.cli_exit(command + ["--help"], 0))
         for flags in [["--replace-key"], ["--key-file", "x"], ["--check"]]:
             self.cli_exit(command + flags, 2)
+
+    def test_wecom_conflicts_are_rejected_before_deploy(self):
+        with patch.object(server, "read_wecom_key") as read, patch.object(server, "send_wecom") as send:
+            for action in ("deploy", "show"):
+                self.cli_exit(["fscc", "server", action, "--wecom", "--wecom-uri"], 2)
+            for flag in ("--wecom", "--wecom-uri"):
+                self.cli_exit(["fscc", "server", "deploy", "--check", flag], 2)
+            read.assert_not_called()
+            send.assert_not_called()
+
+    def test_wecom_is_opt_in_and_sends_exactly_the_selected_value(self):
+        pin = "Ab_-" * 17
+        uri = "fscc+ssh://fsccproxy@203.0.113.1:22?hostkey=" + pin
+        for action in ("deploy", "show"):
+            for flags, expected in [([], None), (["--wecom"], pin), (["--wecom-uri"], uri)]:
+                argv = ["fscc", "server", action] + flags
+                output = io.StringIO()
+
+                def key_prompt():
+                    self.assertEqual(output.getvalue(), uri + "\n")
+                    return "mock-webhook-key"
+
+                with self.subTest(argv=argv), patch.object(server.sys, "argv", argv), \
+                        patch("sys.stdout", output), patch("sys.stderr", io.StringIO()), \
+                        patch.object(server, "deploy_as_root", return_value=uri), \
+                        patch.object(server, "read_wecom_key", side_effect=key_prompt) as read, \
+                        patch.object(server, "send_wecom", return_value=None) as send:
+                    server.main()
+                    self.assertEqual(output.getvalue(), uri + "\n")
+                    if expected is None:
+                        read.assert_not_called()
+                        send.assert_not_called()
+                    else:
+                        read.assert_called_once_with()
+                        send.assert_called_once_with("mock-webhook-key", expected)
+
+    def test_wecom_failure_keeps_uri_and_suggests_show_without_exposing_key(self):
+        uri = "fscc+ssh://fsccproxy@203.0.113.1:22?hostkey=" + "A" * 68
+        argv = ["fscc", "server", "deploy", "--wecom-uri"]
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(server.sys, "argv", argv), patch("sys.stdout", output), \
+                patch("sys.stderr", errors), patch.object(server, "deploy_as_root", return_value=uri), \
+                patch.object(server, "read_wecom_key", return_value="mock-webhook-key"), \
+                patch.object(server, "send_wecom", side_effect=RuntimeError("mock-webhook-key")) as send, \
+                self.assertRaises(SystemExit) as caught:
+            server.main()
+        self.assertEqual(caught.exception.code, 3)
+        self.assertEqual(output.getvalue(), uri + "\n")
+        send.assert_called_once_with("mock-webhook-key", uri)
+        self.assertIn("fscc server show", errors.getvalue())
+        self.assertNotIn("mock-webhook-key", errors.getvalue())
 
     def test_no_implicit_deployment_for_release_or_malformed_commands(self):
         for command in [[], ["server"], ["deploy"], ["--check"], ["server", "--check"],
