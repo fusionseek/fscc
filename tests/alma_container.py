@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 """Destructive, one-shot AlmaLinux image test. Requires Docker --rm --network none,
-/src mounted read-only, FSCC_DISPOSABLE_ALMA=1 and fresh ssh-keygen -A host keys.
+/src mounted read-only, FSCC_DISPOSABLE_ALMA=1, /tmp/ss.tar.xz and fresh host keys.
 Only systemctl is replaced. No real machine or long-lived container is a test target.
 """
 import base64
@@ -18,6 +18,7 @@ import threading
 import time
 
 PORT = "22422"
+SS_PORT = 8388
 HOST = "api.anthropic.com"
 
 
@@ -57,9 +58,12 @@ def guard():
 
 
 def run_test(tmp):
-    spec = importlib.util.spec_from_file_location("server", "/src/deploy-server.py")
-    server = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(server)
+    spec = importlib.util.spec_from_file_location("ss", "/src/tests/ss_container.py")
+    ss = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ss)
+    ss.check_clean_paths()
+    service = ss.Service(SS_PORT)
+    server = ss.load("server", "/src/deploy-server.py")
     real_run = server.run
     Path("/run/sshd").mkdir(mode=0o755, exist_ok=True)
     with open("/etc/hosts", "a") as hosts:
@@ -74,14 +78,9 @@ def run_test(tmp):
     known.write_text("[127.0.0.1]:{} {} {}\n".format(PORT, algo, public))
     daemon = None
 
-    def stop():
-        if daemon and daemon.poll() is None:
-            daemon.terminate()
-            daemon.wait(timeout=5)
-
     def restart():
         nonlocal daemon
-        stop()
+        ss.stop(daemon)
         daemon = subprocess.Popen([server.SSHD, "-D", "-e", "-p", PORT, "-o", "ListenAddress=127.0.0.1",
                                    "-o", "PidFile=" + str(tmp / "sshd.pid")])
         for _ in range(80):
@@ -96,6 +95,8 @@ def run_test(tmp):
     def dispatch(*args):
         if args[0] != "systemctl":
             return real_run(*args)
+        if args[-1] != "sshd.service":
+            return service.dispatch(*args[1:])
         if args[1:] == ("reload", "sshd.service"):
             restart()
         else:
@@ -105,8 +106,8 @@ def run_test(tmp):
 
     server.run = dispatch
     os.environ.pop("SSH_CONNECTION", None)
-    sys.argv = ["fscc", "server", "deploy", "--host", "203.0.113.1", "--port", PORT,
-                "--key-file", key + ".pub"]
+    deploy = ["deploy", "--host", "203.0.113.1", "--port", PORT, "--key-file", key + ".pub"]
+    sys.argv = ["fscc", "server"] + deploy + ["--ssh-only"]
     try:
         restart()
         for _ in range(2):
@@ -116,6 +117,7 @@ def run_test(tmp):
             check(output.getvalue() == expected, "incorrect CLI output or pinned key")
         check(server.existing_account() and server.KEYS.stat().st_mode & 0o777 == 0o644,
               "incorrect account or key permissions")
+        check(service.daemon is None and not ss.CONFIG.exists(), "--ssh-only installed SS")
 
         def snapshot(path):
             # Include inode and timestamps to catch rewrites with identical content.
@@ -164,12 +166,26 @@ def run_test(tmp):
                       "missing explicit forwarding refusal for {}: {!r}".format(target, result.stderr))
         shell = connect(["127.0.0.1", "echo shell-enabled"])
         check(shell.returncode != 0 and b"shell-enabled" not in shell.stdout, "shell allowed")
+
+        # Default deploy adds SS to the existing SSH installation. Omit
+        # --ss-port so a change in the advertised default is caught here.
+        combined = ss.capture(server, *deploy, "--ss-archive", ss.ARCHIVE, "--no-firewall")
+        check(combined == deployed_uri, "joint deploy changed the SSH URI")
+        check(daemon is original_daemon and daemon.poll() is None, "joint deploy restarted sshd")
+        check(service.enabled and ss.capture(server, "ss", "status").strip() == "active",
+              "joint deploy did not activate SS")
+        surge = ss.capture(server, "ss", "show", "--surge")
+        check(", 203.0.113.1, {}, ".format(SS_PORT) in surge, "incorrect joint Surge endpoint")
+        with socket.create_connection((ss.LO, int(PORT)), timeout=3) as ssh_conn, \
+                socket.create_connection((ss.LO, SS_PORT), timeout=3):
+            check(ssh_conn.recv(4, socket.MSG_WAITALL) == b"SSH-", "missing SSH banner")
     finally:
-        stop()
+        ss.stop(service.daemon)
+        ss.stop(daemon)
 
 
 if __name__ == "__main__":
     version = guard()
     with tempfile.TemporaryDirectory(dir="/tmp") as work:
         run_test(Path(work))
-    print("AlmaLinux {}: deployment, read-only show, SSH forwarding and refusals passed".format(version))
+    print("AlmaLinux {}: SSH-only, read-only show, forwarding, refusals and SSH + SS passed".format(version))

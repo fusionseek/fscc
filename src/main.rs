@@ -38,7 +38,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// 通过管理 SSH 连接部署 Linux 节点
+    /// 通过管理 SSH 部署节点或管理独立的 Shadowsocks 服务
     #[command(subcommand)]
     Server(server::Command),
     /// 生成专用密钥或显示已有公钥，私钥保留在本机
@@ -158,12 +158,10 @@ fn choose(profiles: &mut Profiles, name: Option<String>) -> Result<Option<(Strin
 }
 
 async fn run(cli: Cli) -> Result<i32> {
-    let mut profiles = Profiles::load()?;
     let (name, args, doctor) = match cli.action {
         Some(Action::Server(cmd)) => {
             ensure!(cli.interface.is_none(), "--interface 仅适用于会话和诊断");
-            cmd.execute(&mut profiles)?;
-            return Ok(0);
+            return cmd.execute();
         }
         Some(Action::Keygen) => {
             identity::print_or_create()?;
@@ -174,11 +172,11 @@ async fn run(cli: Cli) -> Result<i32> {
             stdin,
             replace,
         }) => {
-            add(&mut profiles, &name, stdin, replace)?;
+            add(&mut Profiles::load()?, &name, stdin, replace)?;
             return Ok(0);
         }
         Some(Action::List) => {
-            let names = profiles.names();
+            let names = Profiles::load()?.names();
             if names.is_empty() {
                 eprintln!("尚无节点。使用 fscc add work 添加，或直接输入 fscc。");
             }
@@ -188,7 +186,7 @@ async fn run(cli: Cli) -> Result<i32> {
             return Ok(0);
         }
         Some(Action::Remove { name }) => {
-            profiles.remove(&name)?;
+            Profiles::load()?.remove(&name)?;
             eprintln!("已移除 {name}");
             return Ok(0);
         }
@@ -197,6 +195,7 @@ async fn run(cli: Cli) -> Result<i32> {
         None => (None, cli.args, false),
     };
     sandbox::check_args(&args)?;
+    let mut profiles = Profiles::load()?;
     let Some((name, endpoint)) = choose(&mut profiles, name)? else {
         return Ok(0);
     };

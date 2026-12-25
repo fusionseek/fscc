@@ -1,25 +1,33 @@
 #!/usr/bin/python3 -I
-"""AlmaLinux, Debian and Ubuntu with systemd and OpenSSH. Stdout is the fscc URI."""
+"""AlmaLinux, Debian and Ubuntu with systemd and OpenSSH. Manage restricted SSH and Shadowsocks."""
 import argparse
 import base64
 import contextlib
 import fcntl
 import getpass
+import grp
+import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import os
+import platform
 from pathlib import Path
 import pwd
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
+from urllib.parse import quote, urljoin, urlsplit
 import warnings
 
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 LANGUAGE = "en"
 USER = "fsccproxy"
 OWNER = "fscc-managed-v1"
@@ -169,8 +177,11 @@ def send_wecom(key, content):
         raise WeComError(msg(f"WeCom error code {code}.", f"企业微信错误码 {code}。"))
 
 
-def notify_wecom(uri, full_uri):
-    if full_uri:
+def notify_wecom(uri, full_uri, surge=False):
+    if surge:
+        note(msg("The entire WeCom group will receive a usable Shadowsocks PASSWORD. Only use a trusted private group.",
+                 "整个群会收到可直接使用的 Shadowsocks 密码。只向可信私密群发送。"))
+    elif full_uri:
         note(msg("The WeCom group will see the full URI, including the VPS IP, port and public host key.",
                  "企业微信群将收到完整节点地址，包括 VPS 的 IP、端口和主机公钥。"))
     else:
@@ -178,7 +189,7 @@ def notify_wecom(uri, full_uri):
                  "企业微信群将只收到 hostkey 公钥值。"))
     try:
         key = read_wecom_key()
-        send_wecom(key, uri if full_uri else uri.split("?hostkey=", 1)[1])
+        send_wecom(key, uri if full_uri or surge else uri.split("?hostkey=", 1)[1])
     except WeComError as error:
         note(str(error))
     except (getpass.GetPassWarning, EOFError, KeyboardInterrupt):
@@ -189,8 +200,9 @@ def notify_wecom(uri, full_uri):
         note(msg("WeCom accepted the message.", "企业微信已接收消息。"))
         return
     flag = "--wecom-uri" if full_uri else "--wecom"
-    note(msg(f"Node ready. Check the group before retrying with fscc server show {flag}.",
-             f"节点已就绪。请先检查群消息，需要时用 fscc server show {flag} 重发。"))
+    retry = "fscc server ss show --wecom-surge" if surge else f"fscc server show {flag}"
+    note(msg(f"Node ready. Check the group before retrying with {retry}.",
+             f"节点已就绪。请先检查群消息，需要时用 {retry} 重发。"))
     sys.exit(3)
 
 
@@ -418,6 +430,7 @@ def deploy(args, unit="ssh.service", selinux=False):
         if client != "127.0.0.1":
             validate(effective(cfg, "127.0.0.1"))
         address = public_address(args, conn, values.get("port", []))
+        args.ssh_endpoint = address
         pin = host_key(values)
         if args.key_file and args.key_file != "-":
             text = Path(args.key_file).read_text(encoding="utf-8")
@@ -487,6 +500,487 @@ def deploy(args, unit="ssh.service", selinux=False):
     return import_uri(address, pin)
 
 
+# GitHub release asset SHA-256 values, cross-checked with the published .sha256 files.
+SS_ARCHIVES = {
+    "x86_64": "8439bf43c324b0fc273e663d0b1f8926fd8f666cbd1e0fd59b35096f0e778e92",
+    "aarch64": "2c24915b56a05effdab5898848bacfbcb625bc277b18febafc7a3aa45f87f3b0",
+}
+SS_MAX_BYTES = 16 * 1024 * 1024
+
+
+def ss_archive_spec():
+    arch = platform.machine()
+    require(arch in SS_ARCHIVES, msg("Requires x86_64 or aarch64 Linux.", "需要 x86_64 或 aarch64 Linux。"))
+    url = ("https://github.com/shadowsocks/shadowsocks-rust/releases/download/v1.25.0/"
+           f"shadowsocks-v1.25.0.{arch}-unknown-linux-musl.tar.xz")
+    return url, SS_ARCHIVES[arch]
+
+
+def ss_download(url):
+    deadline = time.monotonic() + 120
+    context = ssl.create_default_context()
+    for _ in range(4):
+        parts = urlsplit(url)
+        require(parts.scheme == "https" and parts.netloc in (
+            "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"),
+            msg("Refusing non-GitHub or insecure download.", "仅允许 GitHub 官方 HTTPS 下载。"))
+        conn = http.client.HTTPSConnection(parts.netloc, timeout=30, context=context)
+        with contextlib.closing(conn):
+            target = parts.path + ("?" + parts.query if parts.query else "")
+            conn.request("GET", target, headers={"User-Agent": "fscc"})
+            with conn.getresponse() as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    location = response.getheader("Location")
+                    require(location, msg("Missing redirect URL.", "下载重定向地址缺失。"))
+                    url = urljoin(url, location)
+                    continue
+                require(response.status == 200, msg(f"GitHub HTTP {response.status}.",
+                                                    f"GitHub 下载失败，HTTP {response.status}。"))
+                data = bytearray()
+                while len(data) <= SS_MAX_BYTES:
+                    require(time.monotonic() < deadline, msg("Download timed out.", "下载超时。"))
+                    chunk = response.read1(min(65536, SS_MAX_BYTES + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                return data
+    raise ValueError(msg("Too many GitHub redirects.", "GitHub 下载重定向过多。"))
+
+
+def ss_binary(archive=None, member="ssserver"):
+    require(member in ("ssserver", "sslocal"), msg("Unknown program.", "不支持该程序。"))
+    url, digest = ss_archive_spec()
+    if archive is None:
+        try:
+            data = ss_download(url)
+        except (OSError, http.client.HTTPException) as error:
+            raise RuntimeError(msg("GitHub download failed. Check HTTPS access or use a local archive.",
+                                   "GitHub 下载失败，请检查 HTTPS 连接或使用本地归档。")) from error
+    else:
+        path = Path(archive)
+        require(path.is_file(), msg("Expected a local archive file.", "请提供本地归档文件。"))
+        with path.open("rb") as source:
+            data = source.read(SS_MAX_BYTES + 1)
+    require(len(data) <= SS_MAX_BYTES, msg("Archive exceeds 16 MiB.", "归档超过 16 MiB。"))
+    require(hashlib.sha256(data).hexdigest() == digest,
+            msg("Archive SHA-256 mismatch. Check the release and architecture.",
+                "归档 SHA-256 不匹配，请确认版本和架构。"))
+    # Verify the exact bytes before any decompression. Never extract paths to disk.
+    invalid = msg("Invalid binary in release archive.", "归档中的程序不符合预期。")
+    binary = None
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r|xz") as bundle:
+            for entry in bundle:
+                if entry.name != member:
+                    continue
+                require(binary is None and entry.type in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                        and 0 < entry.size <= SS_MAX_BYTES, invalid)
+                with bundle.extractfile(entry) as source:
+                    binary = source.read(entry.size)
+                require(len(binary) == entry.size and binary.startswith(b"\x7fELF"), invalid)
+    except (tarfile.TarError, EOFError) as error:
+        raise ValueError(msg("Cannot read the archive. Python xz/lzma support is required.",
+                             "无法读取归档，Python 需要支持 xz/lzma。")) from error
+    require(binary is not None, invalid)
+    return binary
+
+
+SS_NAME = "fscc-ss.service"
+SS_USER = "fsccss"
+SS_OWNER = "fscc-managed-ss-v1"
+SS_DIR = Path("/etc/fscc-ss")
+SS_EXEC = Path("/usr/local/bin/fscc-ssserver")
+SS_UNIT = Path("/etc/systemd/system") / SS_NAME
+SS_METHOD = "2022-blake3-aes-256-gcm"
+SS_DEFAULT_PORT = 8388
+SS_MANIFEST = "managed.json"
+SS_METHODS = ("deploy", "show", "status", "rotate", "uninstall")
+SS_FAILURES = (OSError, ValueError, RuntimeError, EOFError, subprocess.TimeoutExpired)
+
+
+def ss_service():
+    return f"""# {SS_OWNER}
+[Unit]
+Description=fscc Shadowsocks for Surge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={SS_USER}
+Group={SS_USER}
+ExecStart={SS_EXEC} -c {SS_DIR}/server.json
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
+""".encode("ascii")
+
+
+def ss_acl(host):
+    # Block access to private networks, loopback and cloud metadata addresses.
+    return ("""[outbound_block_list]
+0.0.0.0/8
+10.0.0.0/8
+100.64.0.0/10
+127.0.0.0/8
+169.254.0.0/16
+172.16.0.0/12
+192.168.0.0/16
+198.18.0.0/15
+224.0.0.0/4
+240.0.0.0/4
+::/128
+::1/128
+::ffff:0:0/96
+fc00::/7
+fe80::/10
+ff00::/8
+||localhost
+||metadata.google.internal
+""" + host + "\n").encode("ascii")
+
+
+def ss_config(host, port, password):
+    return {"server": "::" if ":" in host else "0.0.0.0", "server_port": port,
+            "mode": "tcp_and_udp", "method": SS_METHOD, "password": password,
+            "acl": str(SS_DIR / "outbound.acl")}
+
+
+def ss_output(host, config, uri=False):
+    port, password = config["server_port"], config["password"]
+    endpoint = authority(host, port)
+    if uri:
+        # SIP002 requires plain, percent-encoded userinfo for AEAD-2022.
+        return "ss://{}:{}@{}#FSCC-SS".format(SS_METHOD, quote(password, safe=""), endpoint)
+    return (f"FSCC-SS = ss, {host}, {port}, encrypt-method={SS_METHOD}, "
+            f"password={password}, udp-relay=true")
+
+
+def ss_account(create=False):
+    try:
+        account = pwd.getpwnam(SS_USER)
+    except KeyError:
+        if not create:
+            return None
+        run("useradd", "--system", "--no-create-home", "--home-dir", "/nonexistent",
+            "--shell", SHELL, "--comment", SS_OWNER, "--user-group", SS_USER)
+        return ss_account()
+    try:
+        group = grp.getgrgid(account.pw_gid)
+    except KeyError:
+        raise ValueError("Missing fsccss group. Check the service account.") from None
+    require(account.pw_uid > 0 and account.pw_gid > 0 and account.pw_gecos == SS_OWNER
+            and account.pw_shell == SHELL and account.pw_dir == "/nonexistent"
+            and group.gr_name == SS_USER and not set(group.gr_mem).difference([SS_USER])
+            and not any(p.pw_gid == account.pw_gid and p.pw_uid != account.pw_uid for p in pwd.getpwall()),
+            "Unsafe or unrelated fsccss account or group. Refusing to use it.")
+    return account
+
+
+def ss_files():
+    return (SS_EXEC, SS_UNIT, SS_DIR / "outbound.acl", SS_DIR / "server.json", SS_DIR / SS_MANIFEST)
+
+
+def ss_load():
+    for path in (SS_DIR, SS_EXEC.parent, SS_UNIT.parent):
+        require(not path.is_symlink(), f"Refusing symlink {path}")
+        if path.exists():
+            st = path.stat()
+            require(path.is_dir() and st.st_uid == os.geteuid() and not st.st_mode & 0o022,
+                    f"Unsafe directory {path}")
+    for path in ss_files():
+        safe_file(path)
+    require(not any(os.path.lexists(str(Path(d) / SS_NAME))
+                    for d in ("/run/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")),
+            "A conflicting systemd unit exists.")
+    if not SS_DIR.exists() and not SS_EXEC.exists() and not SS_UNIT.exists():
+        return None
+    require(all(p.is_file() for p in ss_files()), "Incomplete or unmanaged fscc-ss installation.")
+    account = ss_account()
+    config_path = SS_DIR / "server.json"
+    require(account is not None and config_path.stat().st_gid == account.pw_gid
+            and config_path.stat().st_mode & 0o7777 == 0o640
+            and SS_DIR.stat().st_gid == account.pw_gid and SS_DIR.stat().st_mode & 0o7777 == 0o750,
+            "Unsafe Shadowsocks permissions. Refusing to read the key.")
+    try:
+        state = json.loads((SS_DIR / SS_MANIFEST).read_text(encoding="ascii"))
+        config = json.loads(config_path.read_text(encoding="ascii"))
+        host, port = state["host"], state["port"]
+        password = config["password"]
+        raw = base64.b64decode(password, validate=True)
+        valid = (state["owner"] == SS_OWNER and type(port) is int and 1024 <= port <= 65535
+                 and isinstance(host, str) and str(ipaddress.ip_address(host)) == host
+                 and authority(host, port) and len(raw) == 32
+                 and base64.b64encode(raw).decode("ascii") == password
+                 and config == ss_config(host, port, password)
+                 and isinstance(state["rules"], list)
+                 and all(re.fullmatch(r"[A-Za-z0-9_-]+:(runtime|permanent):(tcp|udp)", r)
+                         for r in state["rules"]))
+        digest = state["digest"]
+    except (KeyError, ValueError, TypeError, AttributeError):
+        raise ValueError("Invalid fscc-ss configuration.") from None
+    require(valid and SS_UNIT.read_bytes() == ss_service()
+            and (SS_DIR / "outbound.acl").read_bytes() == ss_acl(host)
+            and hashlib.sha256(SS_EXEC.read_bytes()).hexdigest() == digest,
+            "Unmanaged or modified fscc-ss installation. Check files before continuing.")
+    return state, config, account
+
+
+def ss_json(value):
+    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("ascii")
+
+
+def ss_write(path, data, mode, selinux, gid=None):
+    with staged(path, data, mode) as tmp:
+        if gid is not None:
+            os.chown(str(tmp), -1, gid)
+        os.replace(tmp, path)
+    relabel(path, selinux)
+
+
+def ss_systemd(check):
+    try:
+        run("systemctl", check, "--quiet", SS_NAME)
+    except RuntimeError:
+        return False
+    return True
+
+
+def ss_free(bind, port):
+    family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(family, kind) as sock:
+            sock.bind((bind, port))
+
+
+def ss_listening(config, uid):
+    # Check the identity of the bound sockets, not just an open TCP port.
+    suffix = "6" if ":" in config["server"] else ""
+    endpoint = ("0" * (32 if suffix else 8)) + ":{:04X}".format(config["server_port"])
+    for proto, status in (("tcp", "0A"), ("udp", "07")):
+        with open("/proc/net/" + proto + suffix, encoding="ascii") as source:
+            if not any(len(row) > 7 and row[1] == endpoint and row[3] == status and row[7] == str(uid)
+                       for row in (line.split() for line in source)):
+                return False
+    return True
+
+
+def ss_start(config, account):
+    run("systemctl", "restart", SS_NAME)
+    for _ in range(50):
+        if ss_listening(config, account.pw_uid):
+            run("systemctl", "is-active", "--quiet", SS_NAME)
+            return
+        time.sleep(0.1)
+    raise RuntimeError("fscc-ss did not bind both TCP and UDP. Check systemctl status fscc-ss.")
+
+
+def ss_firewall(zone, scope, protocol, port, add):
+    args = ["firewall-cmd", "--zone=" + zone]
+    if scope == "permanent":
+        args.append("--permanent")
+    spec = f"{port}/{protocol}"
+    ports = run(*args, "--list-ports").split()
+    # Do not claim an existing port range or split one on uninstall.
+    for entry in ports:
+        span, _, proto = entry.partition("/")
+        if protocol == proto and re.fullmatch(r"[0-9]+-[0-9]+", span):
+            low, high = map(int, span.split("-"))
+            if low <= port <= high:
+                return False
+    present = spec in ports
+    if present == add:
+        return False
+    run(*args, ("--add-port=" if add else "--remove-port=") + spec)
+    return True
+
+
+def ss_open_ports(port, changes):
+    if not shutil.which("firewall-cmd"):
+        return
+    try:
+        run("firewall-cmd", "--state")
+    except RuntimeError:
+        note("firewalld is inactive. Check your host firewall separately.")
+        return
+    zone = run("firewall-cmd", "--get-default-zone").strip()
+    require(re.fullmatch(r"[A-Za-z0-9_-]+", zone), "Unexpected firewalld zone.")
+    for scope in ("runtime", "permanent"):
+        for proto in ("tcp", "udp"):
+            if ss_firewall(zone, scope, proto, port, True):
+                changes.append(f"{zone}:{scope}:{proto}")
+    note(f"firewalld zone {zone} allows TCP and UDP port {port}.")
+
+
+def ss_close_ports(port, rules):
+    for entry in reversed(rules):
+        ss_firewall(*entry.split(":"), port, False)
+
+
+def ss_address(args, previous):
+    host = args.host
+    if not host and previous:
+        host = previous[0]["host"]
+    if not host:
+        conn = os.environ.get("SSH_CONNECTION", "").split()
+        host = conn[2] if len(conn) == 4 else None
+        if sys.stdin.isatty():
+            host = prompt(msg("VPS public IP address", "VPS 的 IP 地址"), host)
+    require(host, "Provide the VPS IP with --host.")
+    port = args.ss_port or (previous[0]["port"] if previous else SS_DEFAULT_PORT)
+    authority(host, port)
+    host = str(ipaddress.ip_address(host))
+    require(not previous or (host, port) == (previous[0]["host"], previous[0]["port"]),
+            "Another SS endpoint is already configured. Use ss show --host to override the export IP "
+            "or uninstall the managed SS service before changing the listener.")
+    return host, port
+
+
+def ss_install(args, selinux, previous):
+    host, port = ss_address(args, previous)
+    require(Path(SHELL).is_file() and shutil.which("useradd"), "Missing nologin or useradd (shadow-utils).")
+    ss_archive_spec()
+    if previous:
+        state, config, account = previous
+    else:
+        ss_account()
+        state = {"owner": SS_OWNER, "host": host, "port": port, "rules": []}
+        config = ss_config(host, port, base64.b64encode(os.urandom(32)).decode("ascii"))
+    active = bool(previous and ss_systemd("is-active"))
+    enabled = bool(previous and ss_systemd("is-enabled"))
+    if not active:
+        ss_free(config["server"], port)
+    else:
+        require(ss_listening(config, account.pw_uid), "Managed service is not listening as expected.")
+    binary = ss_binary(args.ss_archive) if args.ss_archive or (not previous and not args.check) else None
+    if previous and binary is not None:
+        require(hashlib.sha256(binary).hexdigest() == state["digest"], "Unexpected ssserver binary.")
+    if args.check:
+        note(f"Shadowsocks preflight passed for TCP/UDP {port}. Service and firewall unchanged.")
+        return None
+    changes = []
+    created = []
+    started = False
+    try:
+        if not previous:
+            account = ss_account(create=True)
+            require(account is not None, "Unable to verify the fsccss account.")
+            SS_DIR.mkdir(mode=0o750)
+            os.chown(str(SS_DIR), -1, account.pw_gid)
+            SS_DIR.chmod(0o750)
+            relabel(SS_DIR, selinux)
+            SS_EXEC.parent.mkdir(parents=True, exist_ok=True)
+            state["digest"] = hashlib.sha256(binary).hexdigest()
+            for path, data, mode, gid in (
+                    (SS_EXEC, binary, 0o755, None),
+                    (SS_UNIT, ss_service(), 0o644, None),
+                    (SS_DIR / "outbound.acl", ss_acl(host), 0o640, account.pw_gid),
+                    (SS_DIR / "server.json", ss_json(config), 0o640, account.pw_gid)):
+                created.append(path)
+                ss_write(path, data, mode, selinux, gid)
+            run("systemctl", "daemon-reload")
+        if not enabled:
+            run("systemctl", "enable", SS_NAME)
+        if not active:
+            started = True
+            ss_start(config, account)
+        if not args.no_firewall:
+            ss_open_ports(port, changes)
+        if changes or not previous:
+            state["rules"] = sorted(set(state["rules"] + changes))
+            if not previous:
+                created.append(SS_DIR / SS_MANIFEST)
+            ss_write(SS_DIR / SS_MANIFEST, ss_json(state), 0o600, selinux)
+    except BaseException:
+        # Roll back only what this invocation changed. Keep the nologin user.
+        with contextlib.suppress(*SS_FAILURES):
+            ss_close_ports(port, changes)
+        if started:
+            with contextlib.suppress(*SS_FAILURES):
+                run("systemctl", "stop", SS_NAME)
+        if not enabled and (previous or created):
+            with contextlib.suppress(*SS_FAILURES):
+                run("systemctl", "disable", SS_NAME)
+        if not previous:
+            for path in reversed(created):
+                with contextlib.suppress(FileNotFoundError):
+                    path.unlink()
+            with contextlib.suppress(OSError):
+                SS_DIR.rmdir()
+            if created:
+                run("systemctl", "daemon-reload")
+        raise
+    note(msg(f"Shadowsocks ready. Allow inbound TCP and UDP {port} in your cloud firewall.",
+             f"Shadowsocks 已就绪。请确认云安全组允许 TCP 和 UDP 端口 {port}。"))
+    return ss_output(host, config)
+
+
+def ss_rotate(config, account, selinux):
+    path = SS_DIR / "server.json"
+    changed = dict(config, password=base64.b64encode(os.urandom(32)).decode("ascii"))
+    try:
+        ss_write(path, ss_json(changed), 0o640, selinux, account.pw_gid)
+        ss_start(changed, account)
+    except BaseException:
+        ss_write(path, ss_json(config), 0o640, selinux, account.pw_gid)
+        ss_start(config, account)
+        raise
+    note("Old clients must update their password. Run fscc server ss show --surge.")
+    return "rotated"
+
+
+def ss_remove(state):
+    # Refuse to discard ownership records if the firewall cannot be cleaned up.
+    ss_close_ports(state["port"], state["rules"])
+    run("systemctl", "stop", SS_NAME)
+    run("systemctl", "disable", SS_NAME)
+    for path in ss_files():
+        path.unlink()
+    with contextlib.suppress(OSError):
+        SS_DIR.rmdir()
+    run("systemctl", "daemon-reload")
+    return "uninstalled"
+
+
+def ss_manage(args, selinux):
+    previous = ss_load()
+    action = args.ss_action
+    if action == "deploy":
+        return ss_install(args, selinux, previous)
+    if action == "status":
+        if not previous:
+            return "not installed"
+        state, config, account = previous
+        note(f"Shadowsocks {SS_METHOD} TCP/UDP {state['port']}")
+        return "active" if ss_systemd("is-active") and ss_listening(config, account.pw_uid) else "inactive"
+    require(previous, "No managed Shadowsocks service. Run fscc server ss deploy first.")
+    state, config, account = previous
+    if action == "show":
+        return ss_output(args.host or state["host"], config, args.uri)
+    require(args.yes, "Confirm with --yes.")
+    if action == "rotate":
+        return ss_rotate(config, account, selinux)
+    if action == "uninstall":
+        return ss_remove(state)
+    raise ValueError("Unknown Shadowsocks command.")
+
+
 def address_options(parser):
     notify = parser.add_mutually_exclusive_group()
     notify.add_argument("--wecom", action="store_true",
@@ -505,7 +999,44 @@ def address_options(parser):
                                  "对外 SSH 端口，省略时读取当前 SSH 会话或 sshd 配置"))
 
 
-def deploy_options(parser):
+def ss_deploy_options(parser):
+    parser.add_argument("--ss-port", type=int,
+                        help=msg("Shadowsocks TCP and UDP port (default 8388 or current port)",
+                                 "Shadowsocks 的 TCP 和 UDP 端口，默认沿用已部署端口或使用 8388"))
+    parser.add_argument("--ss-archive", metavar="FILE",
+                        help=msg("Use a local pinned shadowsocks-rust .tar.xz archive",
+                                 "使用本机已下载的指定版本 shadowsocks-rust .tar.xz 包"))
+    parser.add_argument("--no-firewall", action="store_true",
+                        help=msg("Do not add any firewalld rules", "不修改 firewalld"))
+
+
+def ss_options(actions):
+    desc = msg("Manage Shadowsocks for Surge independently of SSH", "独立管理供 Surge 使用的 Shadowsocks 服务")
+    ss = actions.add_parser("ss", description=desc, help=desc, allow_abbrev=False)
+    sub = ss.add_subparsers(dest="ss_action")
+    labels = {"deploy": "Install or verify Shadowsocks", "show": "Print Surge configuration or an ss:// URI",
+              "status": "Check both TCP and UDP listeners", "rotate": "Revoke the old password",
+              "uninstall": "Stop and remove the managed Shadowsocks service"}
+    for action in SS_METHODS:
+        parser = sub.add_parser(action, help=labels[action], description=labels[action], allow_abbrev=False)
+        parser.add_argument("--lang", choices=("en", "zh"), default="en")
+        if action in ("deploy", "show"):
+            parser.add_argument("--host", help="Public VPS IP for Surge")
+            choice = parser.add_mutually_exclusive_group()
+            choice.add_argument("--surge", action="store_true", help="Print a Surge [Proxy] line (default)")
+            if action == "show":
+                choice.add_argument("--uri", action="store_true", help="Print a SIP002 ss:// URI instead")
+            choice.add_argument("--wecom-surge", "--wecom", dest="wecom_surge", action="store_true",
+                                help="Send the Surge line WITH PASSWORD to a trusted WeCom group only")
+        if action == "deploy":
+            ss_deploy_options(parser)
+            parser.add_argument("--check", action="store_true", help="Preflight only")
+        if action in ("rotate", "uninstall"):
+            parser.add_argument("--yes", action="store_true", required=True,
+                                help="Confirm this operation will invalidate existing clients")
+
+
+def deploy_options(parser, legacy=False):
     address_options(parser)
     parser.add_argument("--key-file",
                         help=msg("Path to the Mac public key (.pub). Use - for standard input.",
@@ -515,55 +1046,71 @@ def deploy_options(parser):
                                  "明确替换之前由本脚本授权的 Mac 公钥"))
     parser.add_argument("--check", action="store_true",
                         help=msg("Validate settings without deploying or printing a node URI",
-                                 "仅检查候选配置，不部署或输出地址"))
+                                 "仅检查配置，不部署或输出地址"))
+    if legacy:
+        parser.set_defaults(ssh_only=True)
+    else:
+        ss_deploy_options(parser)
+        parser.add_argument("--ssh-only", action="store_true",
+                            help=msg("Deploy only the restricted SSH node", "只部署 SSH 节点"))
+        parser.add_argument("--wecom-surge", action="store_true",
+                            help=msg("Send Surge configuration WITH PASSWORD to a trusted WeCom group",
+                                     "向可信企业微信群发送包含密码的 Surge 配置"))
 
 
 def parse_args():
-    # Select the language before argparse builds help text, including --help.
     global LANGUAGE
     language = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    # Reject common mistakes before argparse can repeat credentials in stderr.
     for i, arg in enumerate(sys.argv[1:], 1):
-        if (arg.startswith(("--wecom=", "--wecom-uri=")) or WECOM_PATH in arg or
-                (arg in ("--wecom", "--wecom-uri") and i + 1 < len(sys.argv)
+        if (arg.startswith(("--wecom=", "--wecom-uri=", "--wecom-surge=")) or WECOM_PATH in arg or
+                (arg in ("--wecom", "--wecom-uri", "--wecom-surge") and i + 1 < len(sys.argv)
                  and not sys.argv[i + 1].startswith("-"))):
             language.error("Enter the robot URL or key only at the hidden prompt.")
     language.add_argument("--lang", choices=("en", "zh"), default="en")
     LANGUAGE = language.parse_known_args()[0].lang
     prog = Path(sys.argv[0]).name
-    description = msg("Set up a restricted SSH forwarding account without opening a public SOCKS port.",
-                      "为 fscc 配置独立 SSH 转发账号，不开放 SOCKS 公网端口")
+    legacy = prog == "deploy-server.py" and sys.argv[1:2] != ["server"]
+    description = (msg("Set up a restricted SSH forwarding account.", "部署受限 SSH 转发账号。") if legacy else
+                   msg("Deploy restricted SSH and Shadowsocks for Surge. Opens TCP/UDP 8388 by default.",
+                       "同时部署受限 SSH 和 Shadowsocks，默认放行 TCP/UDP 8388 端口。"))
     parser = argparse.ArgumentParser(prog=prog, description=description, allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"fscc {VERSION}")
-    # The historical script name is the only entry point supporting bare flags.
-    legacy = prog == "deploy-server.py" and sys.argv[1:2] != ["server"]
+    parser.set_defaults(host=None, port=None, wecom=False, wecom_uri=False, wecom_surge=False,
+                        ssh_only=False, ss_port=None, ss_archive=None, no_firewall=False, check=False)
     if legacy:
-        deploy_options(parser)
+        deploy_options(parser, legacy=True)
     else:
         server = parser.add_subparsers(dest="group").add_parser(
             "server", help=msg("Manage the Linux server", "管理 Linux 服务端"), allow_abbrev=False)
         actions = server.add_subparsers(dest="action")
-        deploy_parser = actions.add_parser(
-            "deploy", help=description, description=description, allow_abbrev=False)
-        deploy_options(deploy_parser)
-        show_help = msg("Print the current node URI without changing the server.",
-                        "重新显示当前节点地址，不修改服务器配置。")
+        deploy_options(actions.add_parser("deploy", help=description, description=description,
+                                          allow_abbrev=False))
+        show_help = msg("Print the current SSH node URI without changing the server.",
+                        "重新显示当前 SSH 节点地址，不修改服务器配置。")
         address_options(actions.add_parser("show", help=show_help, description=show_help,
                                            allow_abbrev=False))
+        ss_options(actions)
     args = parser.parse_args()
-    # Python 3.6 does not support required=True on add_subparsers.
-    if not legacy and getattr(args, "action", None) not in ("deploy", "show"):
-        parser.error(msg(f"Run {prog} server deploy or use -h for help.",
-                         f"请使用 {prog} server deploy，或添加 -h 查看帮助"))
-    if getattr(args, "check", False) and (args.wecom or args.wecom_uri):
+    if not legacy and getattr(args, "action", None) not in ("deploy", "show", "ss"):
+        parser.error(f"Run {prog} server -h for help.")
+    if getattr(args, "action", None) == "ss" and not getattr(args, "ss_action", None):
+        parser.error(f"Run {prog} server ss -h for help.")
+    if args.wecom_surge and (args.wecom or args.wecom_uri):
+        parser.error("Choose a single WeCom message format.")
+    if args.check and (args.wecom or args.wecom_uri or args.wecom_surge):
         parser.error(msg("--check cannot send notifications.", "--check 预检不能发送消息。"))
+    if args.ssh_only and (args.ss_port is not None or args.ss_archive or args.no_firewall or args.wecom_surge):
+        parser.error("--ssh-only cannot be used with Shadowsocks options.")
+    if args.ss_port is not None and not 1024 <= args.ss_port <= 65535:
+        parser.error("--ss-port must be between 1024 and 65535.")
     if args.port is not None and not 1 <= args.port <= 65535:
         parser.error(msg("--port must be between 1 and 65535.", "--port 应为 1 至 65535"))
-    if getattr(args, "key_file", None) == "":
-        parser.error(msg("--key-file requires a public key path or -.", "--key-file 需要公钥文件路径或 -"))
+    if getattr(args, "key_file", None) == "" or args.ss_archive == "":
+        parser.error("Provide a valid file path.")
     if args.host is not None:
         try:
             authority(args.host, 22)
+            args.host = str(ipaddress.ip_address(args.host))
         except ValueError:
             parser.error(msg("--host requires a unicast VPS IP address reachable from your Mac.",
                              "--host 需要 Mac 可以访问的 VPS 单播 IP"))
@@ -577,30 +1124,70 @@ def deploy_as_root(args):
     os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
     os.environ["LC_ALL"] = "C"
     unit, selinux = platform_settings()
-    require(Path(SHELL).is_file() and Path(SSHD).is_file() and Path("/usr/bin/ssh-keygen").is_file(),
-            msg("Missing nologin, OpenSSH server or ssh-keygen.", "缺少 nologin、OpenSSH Server 或 ssh-keygen"))
-    if getattr(args, "action", None) == "show":
+    action = getattr(args, "action", "deploy")
+    if action != "ss":
+        require(Path(SHELL).is_file() and Path(SSHD).is_file() and Path("/usr/bin/ssh-keygen").is_file(),
+                msg("Missing nologin, OpenSSH server or ssh-keygen.", "缺少 nologin、OpenSSH Server 或 ssh-keygen"))
+    if action == "show":
         return show(args, unit)
+    if action == "ss" and args.ss_action in ("show", "status"):
+        return ss_manage(args, selinux)
     with open("/run/fscc-deploy.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return deploy(args, unit, selinux)
+        if action == "ss":
+            return ss_manage(args, selinux)
+        if not args.ssh_only:
+            note(msg("Deploying SSH and Shadowsocks (TCP + UDP). Use --ssh-only for SSH alone.",
+                     "本次将部署 SSH 与 Shadowsocks（TCP 和 UDP）。只需要 SSH 时请使用 --ssh-only。"))
+        uri = deploy(args, unit, selinux)
+        if not args.ssh_only:
+            # The public SSH address has already been confirmed, including any NAT mapping.
+            host, _, port = args.ssh_endpoint.rpartition(":")
+            args.host = host.strip("[]")
+            try:
+                previous = ss_load()
+                ss_port = args.ss_port or (previous[0]["port"] if previous else SS_DEFAULT_PORT)
+                require(int(port) != ss_port, "SSH and Shadowsocks require different ports.")
+                args.surge_line = ss_install(args, selinux, previous)
+            except SS_FAILURES as error:
+                if args.check:
+                    raise
+                note(msg(f"SSH is ready. Shadowsocks failed. {error}",
+                         f"SSH 已部署，Shadowsocks 部署失败。{error}"))
+                note("Retry just Shadowsocks with fscc server ss deploy.")
+                args.ss_failed = True
+        return uri
 
 
 def main():
     args = parse_args()
     result = deploy_as_root(args)
-    if result:
-        if sys.argv[0] != "-c":  # A remote Mac deployment imports the URI itself.
-            note(msg("Keep SSH open. On your Mac run fscc add vps, then fscc doctor vps.",
-                     "请保留管理连接，在 Mac 运行 fscc add vps 导入后，用 fscc doctor vps 验证。"))
-            note(msg("=== COPY THE ENTIRE NODE URI BELOW ===", "=== 请复制下方完整节点地址 ==="))
-        print(result, flush=True)
-        if args.wecom or args.wecom_uri:
-            notify_wecom(result, args.wecom_uri)
+    if not result:
+        return
+    if getattr(args, "action", None) == "ss":
+        if args.wecom_surge:
+            notify_wecom(result, False, surge=True)
+        else:
+            print(result, flush=True)
+        return
+    if sys.argv[0] != "-c":  # Mac imports the SSH URI from stdout.
+        note(msg("Keep SSH open. On your Mac run fscc add vps, then fscc doctor vps.",
+                 "请保留管理连接，在 Mac 运行 fscc add vps 导入后，用 fscc doctor vps 验证。"))
+        note(msg("=== COPY THE ENTIRE NODE URI BELOW ===", "=== 请复制下方完整节点地址 ==="))
+    print(result, flush=True)
+    if getattr(args, "ss_failed", False):
+        sys.exit(4)
+    if getattr(args, "surge_line", None):
+        note("Surge (includes password): fscc server ss show --surge")
+        note("Send to a private WeCom group: fscc server ss show --wecom-surge")
+    if args.wecom_surge:
+        notify_wecom(args.surge_line, False, surge=True)
+    elif args.wecom or args.wecom_uri:
+        notify_wecom(result, args.wecom_uri)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, EOFError, RuntimeError, subprocess.TimeoutExpired) as error:
-        sys.exit(msg(f"Deployment failed. {error}", f"部署失败：{error}"))
+    except SS_FAILURES as error:
+        sys.exit(msg(f"Command failed. {error}", f"操作失败。{error}"))

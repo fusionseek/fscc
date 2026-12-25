@@ -21,7 +21,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Prepare disposable OpenSSH server
+      - name: Verify the official Shadowsocks test archive
+        run: |
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
+            https://github.com/shadowsocks/shadowsocks-rust/releases/download/v1.25.0/shadowsocks-v1.25.0.x86_64-unknown-linux-musl.tar.xz \
+            -o "$RUNNER_TEMP/ss.tar.xz"
+          echo "8439bf43c324b0fc273e663d0b1f8926fd8f666cbd1e0fd59b35096f0e778e92  $RUNNER_TEMP/ss.tar.xz" | sha256sum -c -
+      - name: Prepare disposable SSH and Shadowsocks server
         run: |
           docker build -t fscc-alma - <<'DOCKER'
           FROM almalinux:${{ matrix.version }}
@@ -30,13 +36,19 @@ jobs:
       - name: Test CLI, deployment and loopback forwarding without internet
         run: |
           docker run --rm --network none -v "$PWD:/src:ro" -w /src \
+            -v "$RUNNER_TEMP/ss.tar.xz:/tmp/ss.tar.xz:ro" \
             -e FSCC_DISPOSABLE_ALMA=1 fscc-alma bash -euc '
               install -m 0755 deploy-server.py /usr/local/bin/fscc
               fscc --version
               fscc server deploy --help
-              mkdir -p /run/sshd
+              fscc server ss deploy --help
+              mkdir -p /run/sshd /etc/systemd/system
               ssh-keygen -A
               python3 -B tests/deploy_server.py
               python3 -B tests/wecom.py
+              python3 -B tests/ss_binary.py
+              python3 -B tests/ss_service.py
+              python3 -B tests/ss_cli.py
+              python3 -B tests/ss_container.py
               python3 -B tests/alma_container.py
             '
