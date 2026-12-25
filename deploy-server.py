@@ -3,6 +3,7 @@
 import argparse
 import base64
 import contextlib
+import ctypes
 import fcntl
 import getpass
 import grp
@@ -26,8 +27,9 @@ import tempfile
 import time
 from urllib.parse import quote, urljoin, urlsplit
 import warnings
+import zipfile
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 LANGUAGE = "en"
 USER = "fsccproxy"
 OWNER = "fscc-managed-v1"
@@ -154,14 +156,119 @@ def read_wecom_key():
     return value
 
 
-def send_wecom(key, content):
+def _zip_library():
+    # Use the system ABI directly. No helper processes, files or password arguments.
+    c = ctypes
+    ptr, string, num, size = c.c_void_p, c.c_char_p, c.c_int, c.c_size_t
+    mode = c.c_ushort if sys.platform == "darwin" else c.c_uint
+    try:
+        lib = c.CDLL("/usr/lib/libarchive.dylib" if sys.platform == "darwin" else "libarchive.so.13")
+        for symbol, result, args in (
+            ("archive_write_new", ptr, []),
+            ("archive_write_set_format_zip", num, [ptr]),
+            ("archive_write_set_options", num, [ptr, string]),
+            ("archive_write_set_passphrase", num, [ptr, string]),
+            ("archive_write_set_bytes_per_block", num, [ptr, num]),
+            ("archive_write_open_memory", num, [ptr, ptr, size, c.POINTER(size)]),
+            ("archive_entry_new", ptr, []),
+            ("archive_entry_copy_pathname", None, [ptr, string]),
+            ("archive_entry_set_size", None, [ptr, c.c_int64]),
+            ("archive_entry_set_mode", None, [ptr, mode]),
+            ("archive_write_header", num, [ptr, ptr]),
+            ("archive_write_data", c.c_ssize_t, [ptr, string, size]),
+            ("archive_write_finish_entry", num, [ptr]),
+            ("archive_entry_free", None, [ptr]),
+            ("archive_write_close", num, [ptr]),
+            ("archive_write_free", num, [ptr]),
+        ):
+            fn = getattr(lib, symbol)
+            fn.restype, fn.argtypes = result, args
+    except (OSError, AttributeError):
+        raise RuntimeError(msg("Install system libarchive with AES-256 ZIP support.",
+                               "请安装支持 AES-256 ZIP 的系统 libarchive。")) from None
+    return lib
+
+
+def _zip_has_aes256(info):
+    # Check the WinZip AES record in addition to the generic encryption flag.
+    if not (info.flag_bits & 1) or info.compress_type != 99:
+        return False
+    extra = info.extra
+    while len(extra) >= 4:
+        length = int.from_bytes(extra[2:4], "little")
+        if length + 4 > len(extra):
+            return False
+        if extra[:2] == b"\x01\x99":
+            return length == 7 and extra[6:9] == b"AE\x03"
+        extra = extra[4 + length:]
+    return False
+
+
+def encrypted_zip(files, password):
+    require(isinstance(password, str) and password and password.isprintable(),
+            msg("Invalid ZIP password.", "ZIP 密码无效。"))
+    require(isinstance(files, dict) and 0 < len(files) <= 64,
+            msg("Invalid ZIP contents.", "ZIP 文件列表无效。"))
+    for name, data in files.items():
+        require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", name)
+                and not name.endswith(".") and isinstance(data, bytes) and data,
+                msg("Invalid ZIP member.", "ZIP 内文件名或内容无效。"))
+    total = sum(map(len, files.values()))
+    require(total <= 16 * 1024 * 1024, msg("ZIP payload too large.", "ZIP 内容过大。"))
+    lib = _zip_library()
+    error = msg("AES-256 ZIP creation failed. Check system libarchive support.",
+                "创建 AES-256 ZIP 失败，请检查系统 libarchive 支持。")
+
+    def check(status):
+        if status != 0:  # Even ARCHIVE_WARN is fatal for encryption options.
+            raise RuntimeError(error)
+
+    output = ctypes.create_string_buffer(total + 2048 * len(files) + 4096)
+    used = ctypes.c_size_t()
+    writer = lib.archive_write_new()
+    if not writer:
+        raise RuntimeError(error)
+    try:
+        check(lib.archive_write_set_format_zip(writer))
+        check(lib.archive_write_set_options(writer, b"zip:compression=store,zip:encryption=aes256"))
+        check(lib.archive_write_set_passphrase(writer, password.encode("utf-8")))
+        check(lib.archive_write_set_bytes_per_block(writer, 0))
+        check(lib.archive_write_open_memory(writer, output, len(output), ctypes.byref(used)))
+        for name, data in files.items():
+            entry = lib.archive_entry_new()
+            if not entry:
+                raise RuntimeError(error)
+            try:
+                lib.archive_entry_copy_pathname(entry, name.encode("ascii"))
+                lib.archive_entry_set_mode(entry, 0o100600)
+                lib.archive_entry_set_size(entry, len(data))
+                check(lib.archive_write_header(writer, entry))
+                if lib.archive_write_data(writer, data, len(data)) != len(data):
+                    raise RuntimeError(error)
+                check(lib.archive_write_finish_entry(writer))
+            finally:
+                lib.archive_entry_free(entry)
+        check(lib.archive_write_close(writer))
+    finally:
+        check(lib.archive_write_free(writer))
+    result = output[:used.value]
+    try:
+        with zipfile.ZipFile(io.BytesIO(result)) as archive:
+            entries = archive.infolist()
+            if (len(entries) != len(files) or set(archive.namelist()) != set(files)
+                    or not all(_zip_has_aes256(item) for item in entries)):
+                raise RuntimeError(error)
+    except (zipfile.BadZipFile, NotImplementedError):
+        raise RuntimeError(error) from None
+    return result
+
+
+def wecom_post(path, body, content_type):
     # A fixed HTTPS endpoint avoids forwarding the key via redirects or
     # proxy environment variables. Never log the path, response or exception.
-    body = json.dumps({"msgtype": "text", "text": {"content": content}}).encode("utf-8")
     conn = http.client.HTTPSConnection(WECOM_HOST, timeout=10, context=ssl.create_default_context())
     with contextlib.closing(conn):
-        conn.request("POST", WECOM_PATH + key, body=body,
-                     headers={"Content-Type": "application/json; charset=utf-8"})
+        conn.request("POST", path, body=body, headers={"Content-Type": content_type})
         response = conn.getresponse()
         if response.status != 200:
             raise WeComError(msg(f"WeCom HTTP status {response.status}.",
@@ -175,6 +282,72 @@ def send_wecom(key, content):
         raise WeComError(msg("Invalid WeCom response.", "企业微信响应格式异常。"))
     if code != 0:
         raise WeComError(msg(f"WeCom error code {code}.", f"企业微信错误码 {code}。"))
+    return data
+
+
+def read_zip_password():
+    if not sys.stdin.isatty():
+        raise WeComError(msg("A terminal is required for hidden input.", "请在交互终端中输入。"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        password = getpass.getpass(msg("ZIP password (hidden) > ", "ZIP 密码（隐藏输入）> "))
+        if not password.strip() or not password.isprintable():
+            raise WeComError(msg("Enter a non-empty ZIP password.", "请输入非空 ZIP 密码。"))
+        if password != getpass.getpass(msg("Confirm ZIP password (hidden) > ", "再次输入 ZIP 密码（隐藏输入）> ")):
+            raise WeComError(msg("ZIP passwords do not match.", "两次输入的 ZIP 密码不一致。"))
+    return password
+
+
+def wecom_message(key, message):
+    wecom_post(WECOM_PATH + key, json.dumps(message).encode("utf-8"), "application/json; charset=utf-8")
+
+
+def send_wecom(key, content):
+    wecom_message(key, {"msgtype": "text", "text": {"content": content}})
+
+
+def send_wecom_zip(key, blob):
+    if not 5 < len(blob) <= 20 * 1024 * 1024:
+        raise WeComError(msg("Invalid WeCom file size.", "文件大小超出企微限制。"))
+    boundary = "fscc-" + os.urandom(24).hex()
+    header = (f"--{boundary}\r\n"
+              f'Content-Disposition: form-data; name="media"; filename="fscc.zip"; filelength={len(blob)}\r\n'
+              "Content-Type: application/octet-stream\r\n\r\n")
+    body = header.encode("ascii") + blob + f"\r\n--{boundary}--\r\n".encode("ascii")
+    uploaded = wecom_post("/cgi-bin/webhook/upload_media?key=" + key + "&type=file",
+                          body, "multipart/form-data; boundary=" + boundary)
+    media = uploaded.get("media_id")
+    if (uploaded.get("type", "file") != "file" or not isinstance(media, str)
+            or not re.fullmatch(r"[A-Za-z0-9_./+=-]{1,1024}", media)):
+        raise WeComError(msg("Invalid file upload response.", "企微文件上传响应无效。"))
+    note(msg("Encrypted ZIP uploaded. Requesting delivery to the group.",
+             "加密 ZIP 已上传，正在请求发送到群聊。"))
+    wecom_message(key, {"msgtype": "file", "file": {"media_id": media}})
+
+
+def notify_wecom_zip(files):
+    note(msg("fscc.zip contains usable proxy credentials. Use a trusted group. Share the password separately.",
+             "fscc.zip 包含可直接使用的代理凭据。请仅发往可信群聊，并单独传递密码。"))
+    try:
+        password = read_zip_password()
+        try:
+            blob = encrypted_zip(files, password)
+        except (OSError, RuntimeError, ValueError, ctypes.ArgumentError):
+            raise WeComError(msg("Cannot create AES-256 ZIP. Check system libarchive support. Nothing sent.",
+                                 "无法创建 AES-256 ZIP。请检查系统 libarchive 支持，未发送文件。")) from None
+        send_wecom_zip(read_wecom_key(), blob)
+    except WeComError as error:
+        note(str(error))
+    except (getpass.GetPassWarning, EOFError, KeyboardInterrupt):
+        note(msg("Hidden input unavailable or cancelled.", "无法隐藏输入或已取消。"))
+    except (OSError, http.client.HTTPException, ValueError, RuntimeError):
+        note(msg("WeCom delivery could not be confirmed.", "无法确认企业微信是否收到文件。"))
+    else:
+        note(msg("WeCom accepted fscc.zip.", "企业微信已接收 fscc.zip。"))
+        return
+    note(msg("Check the group before retrying with fscc server show --wecom-zip.",
+             "请先检查群消息，需要时运行 fscc server show --wecom-zip 重发。"))
+    sys.exit(3)
 
 
 def notify_wecom(uri, full_uri, surge=False):
@@ -981,8 +1154,49 @@ def ss_manage(args, selinux):
     raise ValueError("Unknown Shadowsocks command.")
 
 
-def address_options(parser):
+def client_files(uri, host, config):
+    # Export only the client settings. server.json also contains the bind address and ACL.
+    client = {"server": host, "server_port": config["server_port"],
+              "method": SS_METHOD, "password": config["password"],
+              "mode": "tcp_and_udp", "local_address": "127.0.0.1", "local_port": 1080}
+    return {
+        "fscc.txt": (uri + "\n").encode("ascii"),
+        "shadowsocks.json": ss_json(client),
+        "surge.conf": ("[Proxy]\n" + ss_output(host, config) + "\n\n[Rule]\nFINAL,FSCC-SS\n").encode("ascii"),
+    }
+
+
+def existing_bundle(args, unit, selinux):
+    # Hold the deployment lock only while taking the snapshot, never during delivery.
+    installing = args.action == "ss" and args.ss_action == "deploy"
+    previous = ss_load()
+    require(previous or installing, msg("Missing Shadowsocks. Run fscc server ss deploy --wecom-zip.",
+                                       "缺少 Shadowsocks。请运行 fscc server ss deploy --wecom-zip。"))
+    if previous and args.host is None:
+        args.host = previous[0]["host"]
+    # Verify SSH first so a failed prerequisite cannot trigger a new SS installation.
+    uri = show(args, unit)
+    host = urlsplit(uri).hostname
+    if installing:
+        args.host = host
+        require(urlsplit(uri).port != (args.ss_port or (previous[0]["port"] if previous else SS_DEFAULT_PORT)),
+                "SSH and Shadowsocks require different ports.")
+        ss_install(args, selinux, previous)
+        previous = ss_load()
+        require(previous, "Missing Shadowsocks configuration after deployment.")
+    return client_files(uri, host, previous[1])
+
+
+def zip_option(group):
+    group.add_argument("--wecom-zip", action="store_true",
+                       help=msg("Send fscc, Shadowsocks and Surge client settings in a password-protected ZIP",
+                                "将 fscc、Shadowsocks 和 Surge 客户端配置打包成加密 ZIP 发送到企业微信"))
+
+
+def address_options(parser, legacy=False):
     notify = parser.add_mutually_exclusive_group()
+    if not legacy:
+        zip_option(notify)
     notify.add_argument("--wecom", action="store_true",
                         help=msg("Send only the public hostkey to WeCom (hidden webhook prompt)",
                                  "只发送 hostkey 到企业微信，机器人地址在提示时输入"))
@@ -1022,7 +1236,9 @@ def ss_options(actions):
         parser.add_argument("--lang", choices=("en", "zh"), default="en")
         if action in ("deploy", "show"):
             parser.add_argument("--host", help="Public VPS IP for Surge")
+            parser.add_argument("--port", type=int, help="External SSH port for --wecom-zip only")
             choice = parser.add_mutually_exclusive_group()
+            zip_option(choice)
             choice.add_argument("--surge", action="store_true", help="Print a Surge [Proxy] line (default)")
             if action == "show":
                 choice.add_argument("--uri", action="store_true", help="Print a SIP002 ss:// URI instead")
@@ -1037,7 +1253,7 @@ def ss_options(actions):
 
 
 def deploy_options(parser, legacy=False):
-    address_options(parser)
+    address_options(parser, legacy)
     parser.add_argument("--key-file",
                         help=msg("Path to the Mac public key (.pub). Use - for standard input.",
                                  "Mac 的 .pub 文件路径，传 - 读取标准输入"))
@@ -1061,11 +1277,14 @@ def deploy_options(parser, legacy=False):
 def parse_args():
     global LANGUAGE
     language = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    flags = ("--wecom", "--wecom-uri", "--wecom-surge", "--wecom-zip")
     for i, arg in enumerate(sys.argv[1:], 1):
-        if (arg.startswith(("--wecom=", "--wecom-uri=", "--wecom-surge=")) or WECOM_PATH in arg or
-                (arg in ("--wecom", "--wecom-uri", "--wecom-surge") and i + 1 < len(sys.argv)
+        if arg.startswith(("--zip-password", "--password", "--webhook", "--wecom-key")):
+            language.error("Enter credentials only at the hidden prompts.")
+        if (arg.startswith(tuple(flag + "=" for flag in flags)) or WECOM_PATH in arg or
+                (arg in flags and i + 1 < len(sys.argv)
                  and not sys.argv[i + 1].startswith("-"))):
-            language.error("Enter the robot URL or key only at the hidden prompt.")
+            language.error("Enter credentials only at the hidden prompts.")
     language.add_argument("--lang", choices=("en", "zh"), default="en")
     LANGUAGE = language.parse_known_args()[0].lang
     prog = Path(sys.argv[0]).name
@@ -1075,7 +1294,7 @@ def parse_args():
                        "同时部署受限 SSH 和 Shadowsocks，默认放行 TCP/UDP 8388 端口。"))
     parser = argparse.ArgumentParser(prog=prog, description=description, allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"fscc {VERSION}")
-    parser.set_defaults(host=None, port=None, wecom=False, wecom_uri=False, wecom_surge=False,
+    parser.set_defaults(host=None, port=None, wecom=False, wecom_uri=False, wecom_surge=False, wecom_zip=False,
                         ssh_only=False, ss_port=None, ss_archive=None, no_firewall=False, check=False)
     if legacy:
         deploy_options(parser, legacy=True)
@@ -1095,11 +1314,14 @@ def parse_args():
         parser.error(f"Run {prog} server -h for help.")
     if getattr(args, "action", None) == "ss" and not getattr(args, "ss_action", None):
         parser.error(f"Run {prog} server ss -h for help.")
-    if args.wecom_surge and (args.wecom or args.wecom_uri):
+    if getattr(args, "action", None) == "ss" and args.port is not None and not args.wecom_zip:
+        parser.error("Use --ss-port for Shadowsocks. --port is the SSH port for --wecom-zip.")
+    if args.wecom_surge and (args.wecom or args.wecom_uri or args.wecom_zip):
         parser.error("Choose a single WeCom message format.")
-    if args.check and (args.wecom or args.wecom_uri or args.wecom_surge):
+    if args.check and (args.wecom or args.wecom_uri or args.wecom_surge or args.wecom_zip):
         parser.error(msg("--check cannot send notifications.", "--check 预检不能发送消息。"))
-    if args.ssh_only and (args.ss_port is not None or args.ss_archive or args.no_firewall or args.wecom_surge):
+    if args.ssh_only and (args.ss_port is not None or args.ss_archive or args.no_firewall
+                          or args.wecom_surge or args.wecom_zip):
         parser.error("--ssh-only cannot be used with Shadowsocks options.")
     if args.ss_port is not None and not 1024 <= args.ss_port <= 65535:
         parser.error("--ss-port must be between 1024 and 65535.")
@@ -1125,15 +1347,17 @@ def deploy_as_root(args):
     os.environ["LC_ALL"] = "C"
     unit, selinux = platform_settings()
     action = getattr(args, "action", "deploy")
-    if action != "ss":
+    if action != "ss" or args.wecom_zip:
         require(Path(SHELL).is_file() and Path(SSHD).is_file() and Path("/usr/bin/ssh-keygen").is_file(),
                 msg("Missing nologin, OpenSSH server or ssh-keygen.", "缺少 nologin、OpenSSH Server 或 ssh-keygen"))
-    if action == "show":
+    if not args.wecom_zip and action == "show":
         return show(args, unit)
-    if action == "ss" and args.ss_action in ("show", "status"):
+    if not args.wecom_zip and action == "ss" and args.ss_action in ("show", "status"):
         return ss_manage(args, selinux)
     with open("/run/fscc-deploy.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.wecom_zip and action in ("ss", "show"):
+            return existing_bundle(args, unit, selinux)
         if action == "ss":
             return ss_manage(args, selinux)
         if not args.ssh_only:
@@ -1149,6 +1373,10 @@ def deploy_as_root(args):
                 ss_port = args.ss_port or (previous[0]["port"] if previous else SS_DEFAULT_PORT)
                 require(int(port) != ss_port, "SSH and Shadowsocks require different ports.")
                 args.surge_line = ss_install(args, selinux, previous)
+                if args.wecom_zip:
+                    current = ss_load()
+                    require(current, "Missing Shadowsocks configuration after deployment.")
+                    return client_files(uri, args.host, current[1])
             except SS_FAILURES as error:
                 if args.check:
                     raise
@@ -1163,6 +1391,11 @@ def main():
     args = parse_args()
     result = deploy_as_root(args)
     if not result:
+        return
+    if args.wecom_zip:
+        if getattr(args, "ss_failed", False):
+            sys.exit(4)
+        notify_wecom_zip(result)
         return
     if getattr(args, "action", None) == "ss":
         if args.wecom_surge:
@@ -1179,7 +1412,7 @@ def main():
         sys.exit(4)
     if getattr(args, "surge_line", None):
         note("Surge (includes password): fscc server ss show --surge")
-        note("Send to a private WeCom group: fscc server ss show --wecom-surge")
+        note("Send encrypted settings to WeCom: fscc server show --wecom-zip")
     if args.wecom_surge:
         notify_wecom(args.surge_line, False, surge=True)
     elif args.wecom or args.wecom_uri:

@@ -31,7 +31,7 @@ jobs:
         run: |
           docker build -t fscc-alma - <<'DOCKER'
           FROM almalinux:${{ matrix.version }}
-          RUN dnf -y install python3 openssh-server openssh-clients shadow-utils policycoreutils && dnf clean all
+          RUN dnf -y install python3 libarchive openssh-server openssh-clients shadow-utils policycoreutils && dnf clean all
           DOCKER
       - name: Test CLI, deployment and loopback forwarding without internet
         run: |
@@ -46,6 +46,9 @@ jobs:
               ssh-keygen -A
               python3 -B tests/deploy_server.py
               python3 -B tests/wecom.py
+              python3 -B tests/wecom_zip.py
+              python3 -B tests/zip_memory.py
+              python3 -B tests/zip_cli.py
               python3 -B tests/ss_binary.py
               python3 -B tests/ss_service.py
               python3 -B tests/ss_cli.py

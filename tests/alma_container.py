@@ -7,6 +7,7 @@ import base64
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import pwd
@@ -176,6 +177,35 @@ def run_test(tmp):
               "joint deploy did not activate SS")
         surge = ss.capture(server, "ss", "show", "--surge")
         check(", 203.0.113.1, {}, ".format(SS_PORT) in surge, "incorrect joint Surge endpoint")
+        # Capture only ciphertext. Keep all three client configurations inside this test.
+        reader = ss.load("zip_memory", "/src/tests/zip_memory.py")
+        sent = []
+        server.read_wecom_key = lambda: "mock-robot-only"
+        server.read_zip_password = lambda: "mock-password-only"
+        server.send_wecom_zip = lambda key, data: sent.append(data)
+        public = ("--host", "203.0.113.1", "--port", PORT)
+        for action in [("show",) + public, tuple(deploy),
+                       ("ss", "show") + public, ("ss", "deploy", "--no-firewall") + public]:
+            output = ss.capture(server, *action, "--wecom-zip")
+            check(not output and len(sent) == 1, "incorrect ZIP delivery count or unexpected stdout")
+            files = reader.read_memory(sent.pop(), "mock-password-only")
+            check(set(files) == {"fscc.txt", "shadowsocks.json", "surge.conf"}, "unexpected ZIP members")
+            check(files["fscc.txt"].decode() == deployed_uri, "wrong fscc import URI")
+            settings = json.loads(files["shadowsocks.json"])
+            check(settings["server"] == "203.0.113.1" and settings["server_port"] == SS_PORT
+                  and settings["local_address"] == ss.LO and settings["method"] == server.SS_METHOD
+                  and settings["password"] == json.loads(ss.CONFIG.read_text())["password"]
+                  and "acl" not in settings, "wrong SS client settings")
+            check(files["surge.conf"].decode() == "[Proxy]\n" + surge + "\n[Rule]\nFINAL,FSCC-SS\n",
+                  "wrong Surge settings")
+        local = tmp / "sslocal"
+        local.write_bytes(server.ss_binary(ss.ARCHIVE, member="sslocal"))
+        local.chmod(0o700)
+        client = tmp / "shadowsocks.json"
+        client.write_bytes(files["shadowsocks.json"])
+        client.chmod(0o600)
+        ss.stop(ss.start(local, client, settings["local_port"]))
+        check(daemon is original_daemon and daemon.poll() is None, "ZIP delivery restarted sshd")
         with socket.create_connection((ss.LO, int(PORT)), timeout=3) as ssh_conn, \
                 socket.create_connection((ss.LO, SS_PORT), timeout=3):
             check(ssh_conn.recv(4, socket.MSG_WAITALL) == b"SSH-", "missing SSH banner")
